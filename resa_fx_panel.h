@@ -8,6 +8,8 @@
  * Controls:      float / int uniform -> one slider per component, bool -> switch.  Live while you drag; saved to fx_values.ini when you let go.
  *                "Reset" puts every value back to the .fx default. */
 
+#include <dispatch/dispatch.h>
+
 typedef struct { double x, y, w, h; } FRect;       /* CGRect on 64-bit iOS */
 typedef struct { double w, h; } FSize;             /* CGSize */
 
@@ -220,4 +222,18 @@ static void panel_build(void) {
 static void panel_toggle(void) {
     if (g_panel) panel_close();
     else panel_build();
+}
+
+/* open_panel=1 / 0 in resa_ao.ini (called from cfg_load, any thread): UIKit work is handed to the main queue.
+ * Opening waits 1.5 s so a panel requested from an ini that is already set at game start finds its window. */
+static atomic_int g_panel_want;
+static void panel_run(void *ctx) {
+    (void)ctx;
+    if (atomic_load(&g_panel_want)) { if (!g_panel) panel_build(); }
+    else panel_close();
+}
+static void panel_request(int open) {
+    atomic_store(&g_panel_want, open);
+    if (open) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1500000000ll), dispatch_get_main_queue(), NULL, panel_run);
+    else      dispatch_async_f(dispatch_get_main_queue(), NULL, panel_run);
 }
