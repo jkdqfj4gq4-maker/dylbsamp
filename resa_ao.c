@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.4"
+#define AO_VERSION "v1.4-p1"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -1476,6 +1476,7 @@ enum { CPASS_TEX_BACKBUFFER = 1, CPASS_TEX_DEPTH = 2, CPASS_TEX_CUSTOM = 3 };   
 typedef struct {
     GLuint prog;
     GLint  uScene, uInput, uDepth, uProj, uSize, uTime, uLut;   /* -1 = this pass does not use it */
+    int    rt0;                                             /* PATCH 1: FxModule.tex index of the effect texture this pass renders into; -1 = it writes the image being processed (every .frag pass) */
     char   label[CUSTOM_NAME_MAX + 64];                     /* for the log: "dof.frag" or "dof.frag pass 2/3 'gather'" */
     int    nbind;                                           /* ReShade-FX samplers of this pass (0 for a .frag pass); bind[b] is sampled from unit CPASS_FX_UNIT0 + b */
     struct { GLint loc; int sem; int custom_id; } bind[CPASS_FX_MAX];   /* uniform location, CPASS_TEX_*, FxModule.tex index for CPASS_TEX_CUSTOM (else -1) */
@@ -1737,6 +1738,7 @@ static int custom_build_pass(GLuint vs, const char *src, const char *label, CPas
         return 2;
     }
     memset(out, 0, sizeof *out);
+    out->rt0    = -1;                                 /* PATCH 1: a .frag pass always writes the image (the memset made it 0 = effect texture 0) */
     out->prog   = pr;
     out->uScene = gl.GetUniformLocation(pr, "uScene");
     out->uInput = gl.GetUniformLocation(pr, "uInput");
@@ -2043,6 +2045,10 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
 
         CPass *cp = &g_cp[g_cp_n];
         memset(cp, 0, sizeof *cp);
+        {                                             /* PATCH 1: rt[0] < 0, or the COLOR texture itself (BackBufferTex), is the image; any other texture is an effect texture this host does not create yet */
+            const int rt = p->rt[0];
+            cp->rt0 = (rt >= 0 && rt < mod.ntex && mod.tex[rt].semantic != FXSEM_COLOR) ? rt : -1;
+        }
         cp->prog   = pr;
         cp->uScene = gl.GetUniformLocation(pr, "uScene");
         cp->uInput = gl.GetUniformLocation(pr, "uInput");
@@ -2101,9 +2107,9 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
         }
         if (!ok) break;
         logf_("fx pass %d/%d '%s': nbind=%d [%s]\n", i + 1, mod.npass, p->name, cp->nbind, sems);
-        if (p->rt[0] >= 0 && p->rt[0] < mod.ntex)
-            logf_("ReShade FX: %s renders into the effect texture '%s', which this host does not create - the pass is drawn into the chain's image instead\n",
-                  cp->label, mod.tex[p->rt[0]].name);
+        if (cp->rt0 >= 0)
+            logf_("ReShade FX: %s renders into the effect texture '%s', which this host does not create yet - PATCH 1: the pass is skipped, not drawn\n",
+                  cp->label, mod.tex[cp->rt0].name);
         if (p->vp_w || p->vp_h || p->blend)
             logf_("ReShade FX: %s asks for viewport %dx%d / blend %d, which this host does not apply\n", cp->label, p->vp_w, p->vp_h, p->blend);
     }
@@ -2187,6 +2193,11 @@ static int load_custom_shader(GLuint vs) {
         return 0;
     }
     logf_("custom shader: '%s' OK - %d pass%s\n", g_cfg.custom_shader_file, g_cp_n, g_cp_n == 1 ? "" : "es");
+    {
+        int off = 0;                                  /* PATCH 1: passes that render into an effect texture (rt0 >= 0) are not drawn yet */
+        for (int i = 0; i < g_cp_n; i++) if (g_cp[i].rt0 >= 0) off++;
+        if (off) logf_("custom shader: PATCH 1 - %d of %d passes render into effect textures and are NOT drawn yet (no bloom / lens flare); %d pass%s write the image\n", off, g_cp_n, g_cp_n - off, g_cp_n - off == 1 ? "" : "es");
+    }
     return 1;
 }
 
@@ -2537,8 +2548,12 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
         if (R.tex_lut) bind_tex(LUT_UNIT, R.tex_lut);     /* uLut: stays bound for every pass of the chain */
         GLuint prev = R.tex_ao[0];                        /* uScene of the next pass */
         int bad = -1;                                     /* index of the pass that raised a GL error */
+        int last = -1;                                    /* PATCH 1: the last pass that writes the IMAGE (rt0 < 0); only it draws into the engine scene FBO */
+        int pp_i = 0;                                     /* PATCH 1: ping-pong index, advanced only by passes that write the image */
+        for (int i = 0; i < n_custom; i++) if (g_cp[i].rt0 < 0) last = i;
         for (int i = 0; i < n_custom; i++) {
             const CPass *cp = &g_cp[i];
+            if (cp->rt0 >= 0) continue;                   /* PATCH 1: renders into an effect texture, which this host does not create yet.  Drawing it into the chain image overwrote the scene: skip it, prev stays */
             gl.UseProgram(cp->prog);
             gl.Uniform1i(cp->uDepth, 0);
             gl.Uniform1i(cp->uInput, 1);
@@ -2558,9 +2573,16 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
                 if (cp->bind[b].loc >= 0) gl.Uniform1i(cp->bind[b].loc, unit);
                 bind_tex(unit, tex);
             }
-            draw_into(i == n_custom - 1 ? sc->fbo : R.fbo_pp[i & 1], w, h);
+            draw_into(i == last ? sc->fbo : R.fbo_pp[pp_i & 1], w, h);
             if (gl_err_drain(cp->label, 1)) { bad = i; break; }
-            prev = R.tex_pp[i & 1];
+            if (i != last) { prev = R.tex_pp[pp_i & 1]; pp_i++; }   /* PATCH 1: what this pass drew is the uScene / BackBuffer of the next image pass */
+        }
+        if (bad < 0 && last < 0) {                        /* PATCH 1: no pass writes the image (all render into effect textures): nothing reached the scene FBO, so give it the plain AO image */
+            static int warned_no_image;
+            if (!warned_no_image) { warned_no_image = 1; logf_("custom shader: no pass of the chain writes the image - the plain AO image is shown\n"); }
+            gl.BindFramebuffer(GLC_READ_FRAMEBUFFER, R.fbo_ao[0]);
+            gl.BindFramebuffer(GLC_DRAW_FRAMEBUFFER, sc->fbo);
+            gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GLC_COLOR_BUFFER_BIT, GLC_NEAREST);
         }
         if (bad >= 0) {
             logf_("custom shader: GL error while drawing %s - the whole chain is switched off until a file changes (AO keeps running)\n",
