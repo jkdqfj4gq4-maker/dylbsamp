@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.4-p1"
+#define AO_VERSION "v1.4-p2"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -171,6 +171,8 @@ typedef char          GLchar;
 #define GLC_UNPACK_SKIP_PIXELS                 0x0CF4
 #define GLC_UNPACK_ALIGNMENT                   0x0CF5
 
+#include "resa_fx_consts.h"   /* FXGL_* constants + the pure reshadefx -> GL tables (needs the typedefs above) */
+
 /* the GL entry points we call ourselves.  Resolved with the REAL dlsym, so they never go through our own hooks. */
 #define GLFN(X) \
     X(void,     BindFramebuffer,        (GLenum, GLuint)) \
@@ -232,7 +234,17 @@ typedef char          GLchar;
     X(GLboolean, IsFramebuffer,         (GLuint)) \
     X(GLboolean, IsTexture,             (GLuint)) \
     X(void,     TexImage2D,             (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
-    X(void,     BindBuffer,             (GLenum, GLuint))
+    X(void,     BindBuffer,             (GLenum, GLuint)) \
+    X(void,     GenerateMipmap,         (GLenum)) \
+    X(void,     GenSamplers,            (GLsizei, GLuint *)) \
+    X(void,     DeleteSamplers,         (GLsizei, const GLuint *)) \
+    X(void,     SamplerParameteri,      (GLuint, GLenum, GLint)) \
+    X(void,     SamplerParameterf,      (GLuint, GLenum, GLfloat)) \
+    X(void,     BlendFuncSeparate,      (GLenum, GLenum, GLenum, GLenum)) \
+    X(void,     BlendEquationSeparate,  (GLenum, GLenum)) \
+    X(void,     ClearColor,             (GLfloat, GLfloat, GLfloat, GLfloat)) \
+    X(void,     Clear,                  (GLbitfield)) \
+    X(void,     GetFloatv,              (GLenum, GLfloat *))
 
 typedef struct {
 #define X(r, n, a) r (*n) a;
@@ -316,6 +328,8 @@ typedef struct {
     int   touch_toggle;
     int   fingers;
     int   verbose;
+    int   fx_show;         /* -1 = off; N = show effect texture #N (see the "fx tex #N" lines in the log) instead of the final image */
+    int   fx_max_rt;       /* draw at most this many effect-texture passes (bisecting aid); 99 = all */
 } Cfg;
 
 static Cfg g_cfg;
@@ -348,6 +362,8 @@ static void cfg_defaults(Cfg *c) {
     c->touch_toggle = 1;
     c->fingers = 5;
     c->verbose = 0;
+    c->fx_show = -1;
+    c->fx_max_rt = 99;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -376,6 +392,8 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "ssr_intensity")) c->ssr_intensity = clampf_(f, 0.0f, 2.0f);
     else if (!strcmp(k, "ssr_max_dist"))  c->ssr_max_dist = clampf_(f, 1.0f, 100.0f);
     else if (!strcmp(k, "ssr_steps"))     c->ssr_steps = clampi_(i, 4, 64);
+    else if (!strcmp(k, "fx_show"))      c->fx_show = clampi_(i, -1, 63);
+    else if (!strcmp(k, "fx_max_rt"))    c->fx_max_rt = clampi_(i, 0, 99);
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -442,6 +460,10 @@ static const char CFG_DEFAULT_TEXT[] =
     "; a colour-grade PNG for the custom shaders (uLut, or iChannel3 in a Shadertoy shader): any LUT picture from ReShade / ENB / photo apps,\n"
     "; copied into Documents under this name.  It reloads by itself when the file changes; without the file a neutral LUT is used (no grade).\n"
     "custom_lut=lut.png\n"
+    "; ReShade effects: fx_show=N shows effect texture #N (numbers are in the log, 'fx tex #N') instead of the final image, -1 = normal.\n"
+    "; fx_max_rt=N draws only the first N passes that render into effect textures (99 = all): for finding which pass breaks the picture.\n"
+    "fx_show=-1\n"
+    "fx_max_rt=99\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
@@ -1075,6 +1097,8 @@ typedef struct {
     GLint     tex[AO_UNITS], smp[AO_UNITS];
     GLboolean cap[8];
     GLboolean dmask, cmask[4];
+    GLint     bf[4], be[2];   /* blend func (src rgb, dst rgb, src a, dst a) + equations: an effect pass with blending changes them */
+    GLfloat   cc[4];          /* clear colour */
 } GLState;
 
 static const GLenum k_caps[8] = {
@@ -1100,6 +1124,13 @@ static void state_save(GLState *s) {
     for (int i = 0; i < 8; i++) s->cap[i] = gl.IsEnabled(k_caps[i]);
     gl.GetBooleanv(GLC_DEPTH_WRITEMASK, &s->dmask);
     gl.GetBooleanv(GLC_COLOR_WRITEMASK, s->cmask);
+    gl.GetIntegerv(FXGL_BLEND_SRC_RGB, &s->bf[0]);
+    gl.GetIntegerv(FXGL_BLEND_DST_RGB, &s->bf[1]);
+    gl.GetIntegerv(FXGL_BLEND_SRC_ALPHA, &s->bf[2]);
+    gl.GetIntegerv(FXGL_BLEND_DST_ALPHA, &s->bf[3]);
+    gl.GetIntegerv(FXGL_BLEND_EQUATION_RGB, &s->be[0]);
+    gl.GetIntegerv(FXGL_BLEND_EQUATION_ALPHA, &s->be[1]);
+    gl.GetFloatv(FXGL_COLOR_CLEAR_VALUE, s->cc);
 }
 
 static void state_restore(const GLState *s) {
@@ -1118,6 +1149,9 @@ static void state_restore(const GLState *s) {
     for (int i = 0; i < 8; i++) { if (s->cap[i]) gl.Enable(k_caps[i]); else gl.Disable(k_caps[i]); }
     gl.DepthMask(s->dmask);
     gl.ColorMask(s->cmask[0], s->cmask[1], s->cmask[2], s->cmask[3]);
+    gl.BlendFuncSeparate((GLenum)s->bf[0], (GLenum)s->bf[1], (GLenum)s->bf[2], (GLenum)s->bf[3]);
+    gl.BlendEquationSeparate((GLenum)s->be[0], (GLenum)s->be[1]);
+    gl.ClearColor(s->cc[0], s->cc[1], s->cc[2], s->cc[3]);
 }
 
 /* ------------------------------------------------------------------ PNG decoder (for the LUT / user texture: Documents/lut.png)
@@ -1476,10 +1510,12 @@ enum { CPASS_TEX_BACKBUFFER = 1, CPASS_TEX_DEPTH = 2, CPASS_TEX_CUSTOM = 3 };   
 typedef struct {
     GLuint prog;
     GLint  uScene, uInput, uDepth, uProj, uSize, uTime, uLut;   /* -1 = this pass does not use it */
-    int    rt0;                                             /* PATCH 1: FxModule.tex index of the effect texture this pass renders into; -1 = it writes the image being processed (every .frag pass) */
+    int    rt0;                                             /* index into g_fxt of the effect texture this pass renders into; -1 = it writes the image being processed (every .frag pass) */
+    int    vp_w, vp_h, clear, gen_mips;                     /* ReShade-FX pass state, only used when rt0 >= 0 (0 = size of the target) */
+    int    blend, src_c, dst_c, op_c, src_a, dst_a, op_a, wmask;
     char   label[CUSTOM_NAME_MAX + 64];                     /* for the log: "dof.frag" or "dof.frag pass 2/3 'gather'" */
     int    nbind;                                           /* ReShade-FX samplers of this pass (0 for a .frag pass); bind[b] is sampled from unit CPASS_FX_UNIT0 + b */
-    struct { GLint loc; int sem; int custom_id; } bind[CPASS_FX_MAX];   /* uniform location, CPASS_TEX_*, FxModule.tex index for CPASS_TEX_CUSTOM (else -1) */
+    struct { GLint loc; int sem; int custom_id; GLuint smp; } bind[CPASS_FX_MAX];   /* uniform location, CPASS_TEX_*, g_fxt index for CPASS_TEX_CUSTOM (else -1), sampler object (0 = none) */
 } CPass;
 static CPass g_cp[CUSTOM_MAX_PASSES];
 static int   g_cp_n;                              /* passes in the chain; 0 = no custom shader active, ao_frame uses the built-in composite */
@@ -1520,13 +1556,20 @@ static const char CUSTOM_HDR[] =
 static const char CUSTOM_MAIN_BRIDGE[] =
     "\nvoid main(){ mainImage(oColor, gl_FragCoord.xy); oColor.a = texelFetch(uInput, ivec2(gl_FragCoord.xy), 0).a; }\n";
 
-static void custom_drop(void) {                   /* delete our programs (current context only) and go back to the built-in composite */
-    for (int i = 0; i < g_cp_n; i++) if (g_cp[i].prog) gl.DeleteProgram(g_cp[i].prog);
+static void fxt_free_all(void);                   /* ReShade-FX effect textures: defined with the FX loader */
+static void fxt_forget(void);
+static void custom_drop(void) {                   /* delete our programs, samplers and effect textures (current context only) and go back to the built-in composite */
+    for (int i = 0; i < g_cp_n; i++) {
+        if (g_cp[i].prog) gl.DeleteProgram(g_cp[i].prog);
+        for (int b = 0; b < g_cp[i].nbind; b++) if (g_cp[i].bind[b].smp) gl.DeleteSamplers(1, &g_cp[i].bind[b].smp);
+    }
     memset(g_cp, 0, sizeof g_cp);
     g_cp_n = 0;
+    fxt_free_all();
 }
 static void custom_forget(void) {                 /* the EAGLContext changed: the old names are not ours here, never delete them */
     memset(g_cp, 0, sizeof g_cp);
+    fxt_forget();
     lut_forget();
     g_cp_n = 0;
     g_csig_n = -1;
@@ -1738,7 +1781,7 @@ static int custom_build_pass(GLuint vs, const char *src, const char *label, CPas
         return 2;
     }
     memset(out, 0, sizeof *out);
-    out->rt0    = -1;                                 /* PATCH 1: a .frag pass always writes the image (the memset made it 0 = effect texture 0) */
+    out->rt0    = -1;                                 /* a .frag pass always writes the image (the memset made it 0 = effect texture 0) */
     out->prog   = pr;
     out->uScene = gl.GetUniformLocation(pr, "uScene");
     out->uInput = gl.GetUniformLocation(pr, "uInput");
@@ -1907,6 +1950,144 @@ static void lut_sync(void) {
     else logf_("lut: neutral %dx%d LUT in use\n", w, h);
 }
 
+/* ------------------------------------------------------------------ ReShade-FX effect textures
+ * Every texture of every loaded .fx gets a slot in g_fxt (FxModule.tex index + the module's base), whatever its kind, so a global index means the same
+ * thing in CPass.rt0 / CPass.bind[].custom_id / the fx_show ini key.  Render-target textures get a GL texture + FBO (format picked by probing
+ * fxk_chain until an FBO on it is complete), textures with source="file.png" get the decoded PNG, the others (COLOR / DEPTH semantic, unused) get nothing:
+ * the image being processed and the depth copy are bound by ao_frame itself.  Freed with the chain (custom_drop), rebuilt with it. */
+#define FXT_MAX 32
+typedef struct {
+    char name[FXM_NAME];
+    int  w, h, levels, fmt_req, fmt_used, semantic, is_rt;
+    GLuint tex, fbo;                 /* 0 = no GL object */
+} FxTex;
+static FxTex g_fxt[FXT_MAX];
+static int   g_fxt_n;
+
+static int attach_fbo(GLuint fbo, GLuint color, const DFmt *depth_fmt, GLuint depth_tex, const char *what);
+
+static int fxt_max_levels(int w, int h) { int m = w > h ? w : h, l = 1; while (m > 1) { m >>= 1; l++; } return l; }
+
+static void fxt_free_all(void) {
+    for (int i = 0; i < g_fxt_n; i++) {
+        if (g_fxt[i].fbo) gl.DeleteFramebuffers(1, &g_fxt[i].fbo);
+        if (g_fxt[i].tex) gl.DeleteTextures(1, &g_fxt[i].tex);
+    }
+    memset(g_fxt, 0, sizeof g_fxt);
+    g_fxt_n = 0;
+}
+static void fxt_forget(void) { memset(g_fxt, 0, sizeof g_fxt); g_fxt_n = 0; }
+
+/* a render target: first format of fxk_chain[requested] whose texture can be an FBO colour attachment on this GPU */
+static int fxt_make_target(FxTex *t) {
+    if (t->w < 1 || t->h < 1 || t->w > 8192 || t->h > 8192) { logf_("ReShade FX: texture '%s' has a bad size %dx%d\n", t->name, t->w, t->h); return 0; }
+    const int lv = t->levels < fxt_max_levels(t->w, t->h) ? (t->levels < 1 ? 1 : t->levels) : fxt_max_levels(t->w, t->h);
+    const int req = t->fmt_req > 0 && t->fmt_req < FXK_NFMT ? t->fmt_req : FXF_RGBA8;
+    for (int k = 0; fxk_chain[req][k]; k++) {
+        const FxkFmt *f = fxk_fmt_of(fxk_chain[req][k]);
+        GLuint tx = 0, fb = 0;
+        gl_err_drain("fx texture (before)", 0);
+        gl.GenTextures(1, &tx);
+        gl.ActiveTexture(GLC_TEXTURE0);
+        gl.BindTexture(GLC_TEXTURE_2D, tx);
+        gl.TexStorage2D(GLC_TEXTURE_2D, lv, f->ifmt, t->w, t->h);
+        gl.TexParameteri(GLC_TEXTURE_2D, GLC_TEXTURE_MIN_FILTER, GLC_NEAREST);       /* the per-pass samplers decide the real filtering */
+        gl.TexParameteri(GLC_TEXTURE_2D, GLC_TEXTURE_MAG_FILTER, GLC_NEAREST);
+        gl.TexParameteri(GLC_TEXTURE_2D, GLC_TEXTURE_WRAP_S, GLC_CLAMP_TO_EDGE);
+        gl.TexParameteri(GLC_TEXTURE_2D, GLC_TEXTURE_WRAP_T, GLC_CLAMP_TO_EDGE);
+        int good = !gl_err_drain("fx texture storage", 0);
+        if (good) {
+            gl.GenFramebuffers(1, &fb);
+            good = attach_fbo(fb, tx, NULL, 0, "effect texture") && !gl_err_drain("fx texture fbo", 0);
+        }
+        if (!good) {
+            logf_("ReShade FX: texture '%s': format %s is not usable as a render target here%s\n", t->name, f->name, fxk_chain[req][k + 1] ? ", trying the next one" : "");
+            if (fb) gl.DeleteFramebuffers(1, &fb);
+            gl.DeleteTextures(1, &tx);
+            continue;
+        }
+        gl.Disable(GLC_SCISSOR_TEST);                     /* start from black (the bracket restores all of this) */
+        gl.ColorMask(1, 1, 1, 1);
+        gl.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        gl.Clear(GLC_COLOR_BUFFER_BIT);
+        t->tex = tx; t->fbo = fb; t->levels = lv; t->fmt_used = f->fxf;
+        return 1;
+    }
+    logf_("ReShade FX: texture '%s': no format of its fallback chain works as a render target - the effect is rejected\n", t->name);
+    return 0;
+}
+
+/* source="file.png": Documents/<file> or Documents/Textures/<file>.  A missing / broken file is not fatal: a 1x1 transparent black texture stands in. */
+static int fxt_make_image(FxTex *t, const char *src) {
+    char path[CUSTOM_PATH_MAX];
+    struct stat st;
+    int found = 0;
+    snprintf(path, sizeof path, "%s/%s", g_dir, src);
+    found = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    if (!found) {
+        snprintf(path, sizeof path, "%s/Textures/%s", g_dir, src);
+        found = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    }
+    unsigned char *px = NULL;
+    int pw = 0, ph = 0;
+    if (found) px = lut_load_png(path, src, (long long)st.st_size, &pw, &ph);
+    else logf_("ReShade FX: texture '%s': source file '%s' is not in Documents (or Documents/Textures) - it samples black\n", t->name, src);
+    if (!px) { px = (unsigned char *)calloc(4, 1); pw = ph = 1; if (!px) return 0; }
+    GLuint tx = lut_upload(px, pw, ph);                   /* bilinear, clamped; leaves tx bound on unit LUT_UNIT */
+    free(px);
+    if (!tx) return 0;
+    int lv = t->levels < fxt_max_levels(pw, ph) ? t->levels : fxt_max_levels(pw, ph);
+    if (lv < 1) lv = 1;
+    if (lv > 1) { gl.ActiveTexture(GLC_TEXTURE0 + (GLenum)LUT_UNIT); gl.BindTexture(GLC_TEXTURE_2D, tx); gl.GenerateMipmap(GLC_TEXTURE_2D); }
+    t->tex = tx; t->w = pw; t->h = ph; t->levels = lv; t->fmt_used = FXF_RGBA8;
+    return 1;
+}
+
+static int fxt_create(const FxModule *mod, int base, const char *file) {
+    memset(&g_fxt[base], 0, sizeof g_fxt[0] * (size_t)mod->ntex);
+    g_fxt_n = base + mod->ntex;                           /* from here custom_drop() frees whatever was made, even if we fail half way */
+    for (int k = 0; k < mod->ntex; k++) {
+        const FxTexDesc *d = &mod->tex[k];
+        FxTex *t = &g_fxt[base + k];
+        snprintf(t->name, sizeof t->name, "%s", d->name);
+        t->w = d->w; t->h = d->h; t->levels = d->levels > 0 ? d->levels : 1;
+        t->fmt_req = d->fmt; t->semantic = d->semantic; t->is_rt = d->render_target;
+        int ok = 1;
+        if (d->semantic != FXSEM_NONE) { logf_("fx tex #%d '%s' (%s): %s, bound by the host\n", base + k, t->name, file, d->semantic == FXSEM_DEPTH ? "scene depth" : "the image being processed"); continue; }
+        if (d->source[0])       ok = fxt_make_image(t, d->source);
+        else if (d->render_target) ok = fxt_make_target(t);
+        else { logf_("fx tex #%d '%s' (%s): not a render target and has no source file - it samples black\n", base + k, t->name, file); continue; }
+        if (!ok) return 0;
+        {
+            char fb[48] = "";
+            if (t->fmt_req && t->fmt_used != t->fmt_req) snprintf(fb, sizeof fb, " (fallback for %s)", fxk_fmt_of(t->fmt_req)->name);
+            logf_("fx tex #%d '%s' (%s): %dx%d levels=%d format=%s%s\n", base + k, t->name, file, t->w, t->h, t->levels, fxk_fmt_of(t->fmt_used)->name, fb);
+        }
+    }
+    return 1;
+}
+
+/* state of one effect-texture pass around its draw: target, viewport, clear, write mask, blend */
+static void fx_pass_begin(const CPass *cp, GLuint fbo, int vw, int vh) {
+    gl.BindFramebuffer(GLC_FRAMEBUFFER, fbo);
+    gl.Viewport(0, 0, vw, vh);
+    if (cp->clear) {
+        gl.ColorMask(1, 1, 1, 1);
+        gl.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        gl.Clear(GLC_COLOR_BUFFER_BIT);
+    }
+    gl.ColorMask((cp->wmask & 1) != 0, (cp->wmask & 2) != 0, (cp->wmask & 4) != 0, (cp->wmask & 8) != 0);
+    if (cp->blend) {
+        gl.Enable(GLC_BLEND);
+        gl.BlendFuncSeparate(fxk_blend_factor(cp->src_c), fxk_blend_factor(cp->dst_c), fxk_blend_factor(cp->src_a), fxk_blend_factor(cp->dst_a));
+        gl.BlendEquationSeparate(fxk_blend_op(cp->op_c), fxk_blend_op(cp->op_a));
+    }
+}
+static void fx_pass_end(const CPass *cp) {
+    gl.ColorMask(1, 1, 1, 1);
+    if (cp->blend) gl.Disable(GLC_BLEND);
+}
+
 #include "resa_fx_api.h"
 
 /* "*.fx" (any case) is a ReShade effect and goes through the bridge; every other name is a .frag-style body (custom_load_file). */
@@ -1991,6 +2172,13 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
         return 0;
     }
     logf_("ReShade FX: '%s' compiled OK. %d passes.\n", sg->name, mod.npass);
+    const int fx_base = g_fxt_n;                      /* this module's textures are g_fxt[fx_base ...] */
+    if (fx_base + mod.ntex > FXT_MAX) {
+        logf_("ReShade FX: '%s' needs %d effect textures, at most %d fit in total - the built-in look stays\n", sg->name, fx_base + mod.ntex, FXT_MAX);
+        fxm_free(&mod);
+        return 0;
+    }
+    if (!fxt_create(&mod, fx_base, sg->name)) { fxm_free(&mod); return 0; }       /* what was made is freed by custom_drop() */
 
     int ok = 1, loaded = 0, uploads = 0, skipped = 0;
     for (int i = 0; ok && i < mod.npass; i++) {
@@ -2045,10 +2233,14 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
 
         CPass *cp = &g_cp[g_cp_n];
         memset(cp, 0, sizeof *cp);
-        {                                             /* PATCH 1: rt[0] < 0, or the COLOR texture itself (BackBufferTex), is the image; any other texture is an effect texture this host does not create yet */
+        {                                             /* rt[0] < 0, or the COLOR texture itself, = the image being processed; any other texture is an effect texture (global index) */
             const int rt = p->rt[0];
-            cp->rt0 = (rt >= 0 && rt < mod.ntex && mod.tex[rt].semantic != FXSEM_COLOR) ? rt : -1;
+            cp->rt0 = (rt >= 0 && rt < mod.ntex && mod.tex[rt].semantic != FXSEM_COLOR) ? fx_base + rt : -1;
         }
+        cp->vp_w = p->vp_w; cp->vp_h = p->vp_h; cp->clear = p->clear; cp->gen_mips = p->gen_mips;
+        cp->blend = p->blend; cp->src_c = p->src_c; cp->dst_c = p->dst_c; cp->op_c = p->op_c;
+        cp->src_a = p->src_a; cp->dst_a = p->dst_a; cp->op_a = p->op_a;
+        cp->wmask = p->wmask ? p->wmask : 0xF;       /* 0 would hide every write */
         cp->prog   = pr;
         cp->uScene = gl.GetUniformLocation(pr, "uScene");
         cp->uInput = gl.GetUniformLocation(pr, "uInput");
@@ -2089,9 +2281,32 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
             const int sem  = fsem == FXSEM_COLOR ? CPASS_TEX_BACKBUFFER
                            : fsem == FXSEM_DEPTH ? CPASS_TEX_DEPTH
                                                  : CPASS_TEX_CUSTOM;
+            const int gid = fx_base + fb->tex;
             cp->bind[slot].loc       = loc;
             cp->bind[slot].sem       = sem;
-            cp->bind[slot].custom_id = sem == CPASS_TEX_CUSTOM ? fb->tex : -1;
+            cp->bind[slot].custom_id = sem == CPASS_TEX_CUSTOM ? gid : -1;
+            cp->bind[slot].smp       = 0;
+            {                                         /* the sampler state of the .fx (filter, address mode, lod) as a sampler object: bind_tex() clears it, ao_frame sets it after */
+                const int has_mips = sem == CPASS_TEX_CUSTOM && g_fxt[gid].levels > 1;
+                unsigned minf = fxk_min_filter(fb->filter, has_mips), magf = fxk_mag_filter(fb->filter);
+                if (sem == CPASS_TEX_DEPTH || (sem == CPASS_TEX_CUSTOM && fxk_fmt_of(g_fxt[gid].fmt_used)->float32)) {
+                    minf = magf = GLC_NEAREST;        /* depth textures cannot be filtered in ES 3.0; 32-bit float needs OES_texture_float_linear (not checked) */
+                }
+                int approx = 0;
+                GLuint sp = 0;
+                gl.GenSamplers(1, &sp);
+                if (sp) {
+                    gl.SamplerParameteri(sp, GLC_TEXTURE_MIN_FILTER, (GLint)minf);
+                    gl.SamplerParameteri(sp, GLC_TEXTURE_MAG_FILTER, (GLint)magf);
+                    gl.SamplerParameteri(sp, GLC_TEXTURE_WRAP_S, (GLint)fxk_wrap(fb->addr_u, &approx));
+                    gl.SamplerParameteri(sp, GLC_TEXTURE_WRAP_T, (GLint)fxk_wrap(fb->addr_v, &approx));
+                    if (has_mips) {
+                        gl.SamplerParameterf(sp, FXGL_TEXTURE_MIN_LOD, fb->min_lod < -1000.0f ? -1000.0f : fb->min_lod);
+                        gl.SamplerParameterf(sp, FXGL_TEXTURE_MAX_LOD, fb->max_lod > 1000.0f ? 1000.0f : fb->max_lod);
+                    }
+                }
+                cp->bind[slot].smp = sp;
+            }
             cp->nbind++;
 
             char one[24];
@@ -2101,17 +2316,19 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
             if (sl >= sizeof sems) sl = sizeof sems - 1;
 
             logf_("ReShade FX: %s sampler '%s' sem=%d loc=%d -> unit %d\n", cp->label, fb->name, sem, loc, CPASS_FX_UNIT0 + slot);
-            if (sem == CPASS_TEX_CUSTOM)
-                logf_("ReShade FX: %s sampler '%s' reads the effect's own texture '%s', which this host does not create - it samples black\n",
+            if (sem == CPASS_TEX_CUSTOM && !g_fxt[gid].tex)
+                logf_("ReShade FX: %s sampler '%s' reads the texture '%s', which has no GL object (no render target, no source file) - it samples black\n",
                       cp->label, fb->name, mod.tex[fb->tex].name);
         }
         if (!ok) break;
         logf_("fx pass %d/%d '%s': nbind=%d [%s]\n", i + 1, mod.npass, p->name, cp->nbind, sems);
         if (cp->rt0 >= 0)
-            logf_("ReShade FX: %s renders into the effect texture '%s', which this host does not create yet - PATCH 1: the pass is skipped, not drawn\n",
-                  cp->label, mod.tex[cp->rt0].name);
-        if (p->vp_w || p->vp_h || p->blend)
-            logf_("ReShade FX: %s asks for viewport %dx%d / blend %d, which this host does not apply\n", cp->label, p->vp_w, p->vp_h, p->blend);
+            logf_("ReShade FX: %s renders into fx tex #%d '%s'  viewport %dx%d  clear=%d mips=%d blend=%d wmask=0x%x\n", cp->label, cp->rt0, g_fxt[cp->rt0].name,
+                  cp->vp_w ? cp->vp_w : g_fxt[cp->rt0].w, cp->vp_h ? cp->vp_h : g_fxt[cp->rt0].h, cp->clear, cp->gen_mips, cp->blend, (unsigned)cp->wmask);
+        if (p->topo != FXK_TOPO_TRIANGLES || (p->nverts != 3 && p->nverts != 0))
+            logf_("ReShade FX: %s draws topology %d with %d vertices; this host always draws one full-screen triangle\n", cp->label, p->topo, p->nverts);
+        if (p->rt[1] >= 0)
+            logf_("ReShade FX: %s uses more than one render target; only the first is written\n", cp->label);
     }
 
     logf_("custom shader: %s pass count: %d compiled, %d loaded, chain %d/%d slots\n", sg->name, mod.npass, loaded, g_cp_n, CUSTOM_MAX_PASSES);
@@ -2194,9 +2411,9 @@ static int load_custom_shader(GLuint vs) {
     }
     logf_("custom shader: '%s' OK - %d pass%s\n", g_cfg.custom_shader_file, g_cp_n, g_cp_n == 1 ? "" : "es");
     {
-        int off = 0;                                  /* PATCH 1: passes that render into an effect texture (rt0 >= 0) are not drawn yet */
-        for (int i = 0; i < g_cp_n; i++) if (g_cp[i].rt0 >= 0) off++;
-        if (off) logf_("custom shader: PATCH 1 - %d of %d passes render into effect textures and are NOT drawn yet (no bloom / lens flare); %d pass%s write the image\n", off, g_cp_n, g_cp_n - off, g_cp_n - off == 1 ? "" : "es");
+        int rt = 0;
+        for (int i = 0; i < g_cp_n; i++) if (g_cp[i].rt0 >= 0) rt++;
+        if (rt) logf_("custom shader: %d of %d passes render into effect textures (%d textures made), %d write the image\n", rt, g_cp_n, g_fxt_n, g_cp_n - rt);
     }
     return 1;
 }
@@ -2225,6 +2442,8 @@ static void res_free_sized(Res *r) {                     /* only valid in the co
     r->fbo_copy = r->fbo_ao[0] = r->fbo_ao[1] = r->fbo_ssr = r->fbo_pp[0] = r->fbo_pp[1] = 0;
     r->tex_depth = r->tex_color = r->tex_ao[0] = r->tex_ao[1] = r->tex_ssr = r->tex_pp[0] = r->tex_pp[1] = 0;
     r->ok = 0;
+    g_csig_n = -1;                                        /* an .fx is compiled for BUFFER_WIDTH/HEIGHT and its textures have that size: reload the chain (custom_poll, within a second) */
+    g_custom_next_us = 0;
 }
 
 static void res_free_all(Res *r) {
@@ -2546,14 +2765,18 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
     if (use_custom) {
         const float t_now = (float)since_s();
         if (R.tex_lut) bind_tex(LUT_UNIT, R.tex_lut);     /* uLut: stays bound for every pass of the chain */
-        GLuint prev = R.tex_ao[0];                        /* uScene of the next pass */
+        GLuint prev = R.tex_ao[0];                        /* uScene / BackBuffer of the next image pass */
         int bad = -1;                                     /* index of the pass that raised a GL error */
-        int last = -1;                                    /* PATCH 1: the last pass that writes the IMAGE (rt0 < 0); only it draws into the engine scene FBO */
-        int pp_i = 0;                                     /* PATCH 1: ping-pong index, advanced only by passes that write the image */
+        int last = -1;                                    /* the last pass that writes the IMAGE (rt0 < 0); only it draws into the engine scene FBO */
+        int pp_i = 0;                                     /* ping-pong index, advanced only by passes that write the image */
+        int rt_n = 0;                                     /* effect-texture passes drawn so far (fx_max_rt) */
         for (int i = 0; i < n_custom; i++) if (g_cp[i].rt0 < 0) last = i;
         for (int i = 0; i < n_custom; i++) {
             const CPass *cp = &g_cp[i];
-            if (cp->rt0 >= 0) continue;                   /* PATCH 1: renders into an effect texture, which this host does not create yet.  Drawing it into the chain image overwrote the scene: skip it, prev stays */
+            const int to_tex = cp->rt0 >= 0;
+            const FxTex *ft = to_tex ? &g_fxt[cp->rt0] : NULL;
+            if (to_tex && (!ft->fbo || rt_n >= c.fx_max_rt)) continue;     /* its texture stays as it is (black); prev stays */
+            if (to_tex) rt_n++;
             gl.UseProgram(cp->prog);
             gl.Uniform1i(cp->uDepth, 0);
             gl.Uniform1i(cp->uInput, 1);
@@ -2567,22 +2790,48 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
             bind_tex(2, prev);
             for (int b = 0; b < cp->nbind; b++) {            /* ReShade-FX samplers: each one gets its own unit, set explicitly */
                 const int unit = CPASS_FX_UNIT0 + b;
+                const int cid = cp->bind[b].custom_id;
                 GLuint tex = cp->bind[b].sem == CPASS_TEX_BACKBUFFER ? prev
                            : cp->bind[b].sem == CPASS_TEX_DEPTH      ? R.tex_depth
-                           : 0;                                        /* custom FX tex not created here */
+                           : (cid >= 0 && cid < g_fxt_n)             ? g_fxt[cid].tex : 0;     /* 0 = a texture without GL object: black */
                 if (cp->bind[b].loc >= 0) gl.Uniform1i(cp->bind[b].loc, unit);
                 bind_tex(unit, tex);
+                if (cp->bind[b].smp) gl.BindSampler((GLuint)unit, cp->bind[b].smp);
             }
-            draw_into(i == last ? sc->fbo : R.fbo_pp[pp_i & 1], w, h);
+            GLuint tgt;
+            int vw = w, vh = h;
+            if (to_tex) {
+                tgt = ft->fbo;
+                vw = cp->vp_w > 0 ? cp->vp_w : ft->w;
+                vh = cp->vp_h > 0 ? cp->vp_h : ft->h;
+                fx_pass_begin(cp, tgt, vw, vh);
+            } else tgt = i == last ? sc->fbo : R.fbo_pp[pp_i & 1];
+            draw_into(tgt, vw, vh);
+            if (to_tex) {
+                fx_pass_end(cp);
+                if (cp->gen_mips && ft->levels > 1) { bind_tex(CPASS_FX_UNIT0, ft->tex); gl.GenerateMipmap(GLC_TEXTURE_2D); }
+            }
             if (gl_err_drain(cp->label, 1)) { bad = i; break; }
-            if (i != last) { prev = R.tex_pp[pp_i & 1]; pp_i++; }   /* PATCH 1: what this pass drew is the uScene / BackBuffer of the next image pass */
+            if (!to_tex && i != last) { prev = R.tex_pp[pp_i & 1]; pp_i++; }
         }
-        if (bad < 0 && last < 0) {                        /* PATCH 1: no pass writes the image (all render into effect textures): nothing reached the scene FBO, so give it the plain AO image */
+        if (bad < 0 && last < 0) {                        /* no pass writes the image (all render into effect textures): give the scene FBO the plain AO image */
             static int warned_no_image;
             if (!warned_no_image) { warned_no_image = 1; logf_("custom shader: no pass of the chain writes the image - the plain AO image is shown\n"); }
             gl.BindFramebuffer(GLC_READ_FRAMEBUFFER, R.fbo_ao[0]);
             gl.BindFramebuffer(GLC_DRAW_FRAMEBUFFER, sc->fbo);
             gl.BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GLC_COLOR_BUFFER_BIT, GLC_NEAREST);
+        }
+        if (bad < 0 && c.fx_show >= 0) {                  /* debug: show effect texture #fx_show full screen instead of the result */
+            if (c.fx_show < g_fxt_n && g_fxt[c.fx_show].fbo) {
+                const FxTex *ft = &g_fxt[c.fx_show];
+                gl.BindFramebuffer(GLC_READ_FRAMEBUFFER, ft->fbo);
+                gl.BindFramebuffer(GLC_DRAW_FRAMEBUFFER, sc->fbo);
+                gl.BlitFramebuffer(0, 0, ft->w, ft->h, 0, 0, w, h, GLC_COLOR_BUFFER_BIT, GLC_NEAREST);
+                gl_err_drain("fx_show blit", 1);               /* a float -> RGBA8 blit may be refused: that must not count as an AO error */
+            } else {
+                static int warned_show;
+                if (warned_show != c.fx_show + 1) { warned_show = c.fx_show + 1; logf_("fx_show=%d: no render-target texture with that number (see the 'fx tex #N' lines)\n", c.fx_show); }
+            }
         }
         if (bad >= 0) {
             logf_("custom shader: GL error while drawing %s - the whole chain is switched off until a file changes (AO keeps running)\n",
