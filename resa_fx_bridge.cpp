@@ -580,6 +580,29 @@ void fxb_need_depth(FxModule &m)
     for (int i = 0; i < m.nuni; i++) if (m.uni[i].source == FXS_BUFREADY_DEPTH) m.need_depth = 1;
 }
 
+/* uniform defaults: the last step of the module build, after the parse and the conversion and right before the module leaves the bridge (an early
+ * return never gets here: the guard's fxm_free() releases the half built module).  Every non-array uniform ends up with a value in FxUniformDesc.init / has_init, so the host never has to guess:
+ *   - the .fx initializer, when there is one (fxb_uniforms copied it);
+ *   - 1        for a bool with source = "bufready_depth" (the host always has a depth copy);
+ *   - identity for a square float matrix (a zero matrix turns every mul() into black);
+ *   - 0        for everything else, which is what ReShade itself starts a plain uniform with.
+ * Arrays keep no default (init holds 16 words, see resa_fx_api.h); the GL default 0 is theirs.  No FxUniformDesc field is added. */
+void fxb_uniform_defaults(FxModule &m)
+{
+    if (!m.uni) return;
+    for (int i = 0; i < m.nuni; i++) {
+        FxUniformDesc &u = m.uni[i];
+        if (u.has_init || u.array_len > 0) continue;
+        memset(u.init, 0, sizeof u.init);
+        if (u.source == FXS_BUFREADY_DEPTH) {
+            u.init[0] = 1u;
+        } else if (u.base == FXU_FLOAT && u.rows > 1 && u.rows == u.cols) {
+            for (int k = 0; k < u.rows && k < 4; k++) u.init[k * u.cols + k] = 0x3F800000u;      /* 1.0f */
+        }
+        u.has_init = 1;
+    }
+}
+
 /* ================================================================== the whole compile */
 
 /* #include reader for the preprocessor (set_include_callbacks in fxb_build): DuckStation's default one segfaults.
@@ -627,6 +650,7 @@ int fxb_build(const FxCompileReq *req, FxModule *out, std::string &why)
     if (!fxb_uniforms(mod, g.m, why)) return 0;
     if (!fxb_techniques(mod, req, cg, g.m, why)) return 0;
     fxb_need_depth(g.m);
+    fxb_uniform_defaults(g.m);
 
     g.release(out);
     return 1;
