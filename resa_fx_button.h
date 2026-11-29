@@ -20,7 +20,7 @@ static id          g_btn_pan;                           /* its pan recognizer (t
 static id          g_btn_lbl;
 static double      g_btn_fx = 0.04, g_btn_fy = 0.40;    /* position as fractions of the free travel range */
 static int         g_btn_inv;                           /* 1 = invisible (still tappable) */
-static int         g_btn_loaded, g_btn_tries;
+static int         g_btn_loaded;
 static atomic_int  g_btn_want = 1, g_btn_reset;
 
 static double btn_clamp01(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
@@ -144,6 +144,15 @@ static void btn_remove(void) {
     g_btn = g_btn_pan = g_btn_lbl = nil;
 }
 
+static void btn_tick(void *ctx);
+static int g_btn_armed;                                                         /* main thread only: one heartbeat in flight */
+static void btn_arm(void) {
+    if (g_btn_armed) return;
+    g_btn_armed = 1;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll), dispatch_get_main_queue(), NULL, btn_tick);
+}
+
+/* runs once a second while the button is wanted: the game makes its own window / view when you join a server, so follow the key window */
 static void btn_run(void *ctx) {
     (void)ctx;
     if (atomic_exchange(&g_btn_reset, 0)) {
@@ -155,23 +164,25 @@ static void btn_run(void *ctx) {
         logf_("fx button: reset to the default spot\n");
     }
     if (!atomic_load(&g_btn_want)) { btn_remove(); return; }
-    if (!g_btn) {
-        btn_build();
-        if (!g_btn && g_btn_tries++ < 10)                                       /* no window yet: try again in a second */
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll), dispatch_get_main_queue(), NULL, btn_run);
-        return;
+    if (!g_btn) btn_build();
+    if (g_btn) {
+        id win = panel_window();
+        id sup = MSG(id, id, SEL)(g_btn, pn("superview"));
+        if (win && sup != win) {
+            padd(win, g_btn);
+            btn_place();
+            logf_("fx button: moved to the current window\n");
+        }
+        if (win) MSG(void, id, SEL, id)(win, pn("bringSubviewToFront:"), g_btn);
     }
-    id win = panel_window();                                                    /* keep it above the game view, and on the current key window */
-    id sup = MSG(id, id, SEL)(g_btn, pn("superview"));
-    if (win && sup != win) { padd(win, g_btn); btn_place(); }
-    if (win) MSG(void, id, SEL, id)(win, pn("bringSubviewToFront:"), g_btn);
+    btn_arm();
 }
+static void btn_tick(void *ctx) { g_btn_armed = 0; btn_run(ctx); }
 
 /* fx_button= / fx_button_reset= in resa_ao.ini (called from cfg_load, any thread) */
 static void btn_request(int on, int reset) {
     atomic_store(&g_btn_want, on);
     if (reset) atomic_store(&g_btn_reset, 1);
-    g_btn_tries = 0;
     if (on) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2000000000ll), dispatch_get_main_queue(), NULL, btn_run);
     else    dispatch_async_f(dispatch_get_main_queue(), NULL, btn_run);
 }
