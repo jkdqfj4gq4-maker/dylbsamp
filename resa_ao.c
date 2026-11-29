@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.4-p2"
+#define AO_VERSION "v1.5-fxui"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -207,6 +207,7 @@ typedef char          GLchar;
     X(GLint,    GetUniformLocation,     (GLuint, const GLchar *)) \
     X(void,     Uniform1i,              (GLint, GLint)) \
     X(void,     Uniform1f,              (GLint, GLfloat)) \
+    X(void,     Uniform1ui,             (GLint, GLuint)) \
     X(void,     Uniform2i,              (GLint, GLint, GLint)) \
     X(void,     Uniform3f,              (GLint, GLfloat, GLfloat, GLfloat)) \
     X(void,     Uniform4f,              (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
@@ -1558,6 +1559,8 @@ static const char CUSTOM_MAIN_BRIDGE[] =
 
 static void fxt_free_all(void);                   /* ReShade-FX effect textures: defined with the FX loader */
 static void fxt_forget(void);
+static void fxu_clear(void);                    /* live uniform registry: resa_fx_uniforms.h */
+static void fxu_forget(void);
 static void custom_drop(void) {                   /* delete our programs, samplers and effect textures (current context only) and go back to the built-in composite */
     for (int i = 0; i < g_cp_n; i++) {
         if (g_cp[i].prog) gl.DeleteProgram(g_cp[i].prog);
@@ -1566,10 +1569,12 @@ static void custom_drop(void) {                   /* delete our programs, sample
     memset(g_cp, 0, sizeof g_cp);
     g_cp_n = 0;
     fxt_free_all();
+    fxu_clear();
 }
 static void custom_forget(void) {                 /* the EAGLContext changed: the old names are not ours here, never delete them */
     memset(g_cp, 0, sizeof g_cp);
     fxt_forget();
+    fxu_forget();
     lut_forget();
     g_cp_n = 0;
     g_csig_n = -1;
@@ -2105,6 +2110,8 @@ static int fx_uniform_settable(const FxUniformDesc *u) {
     return 0;
 }
 
+#include "resa_fx_uniforms.h"   /* live uniform values + ini + host-supplied uniforms */
+
 /* The effect's own uniforms (everything that is not a sampler).  The bridge leaves every non-array uniform with a value in FxUniformDesc.init (the
  * .fx initializer, else 0 / 1 / identity) and the converted GLSL has plain uniforms named FxUniformDesc.glname.  A freshly linked program has all of
  * them at 0, which switches off every strength, colour and matrix of an effect, so each pass gets its defaults right after the link (program values
@@ -2179,6 +2186,7 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
         return 0;
     }
     if (!fxt_create(&mod, fx_base, sg->name)) { fxm_free(&mod); return 0; }       /* what was made is freed by custom_drop() */
+    const int fu_base = fxu_add_module(&mod, sg->name);                           /* live uniforms of this file */
 
     int ok = 1, loaded = 0, uploads = 0, skipped = 0;
     for (int i = 0; ok && i < mod.npass; i++) {
@@ -2253,6 +2261,7 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
         g_cp_n++;                                     /* from here the chain owns the program: custom_drop() deletes it if anything below fails */
         loaded++;
         uploads += fx_apply_uniforms(pr, &mod, &skipped);                     /* the effect's uniforms: the bridge's defaults, see fx_apply_uniforms */
+        fxu_wire_pass(g_cp_n - 1, pr, fu_base, &mod);                         /* current values (saved ini wins over the .fx defaults) */
 
         /* the samplers: FxBind.tex indexes FxModule.tex, whose FxTexDesc.semantic says what the sampler reads.  Neither survives fxm_free(), so what
          * ao_frame needs (uniform location + CPASS_TEX_*) is resolved here, once; wired sampler b is read from unit CPASS_FX_UNIT0 + b. */
@@ -2764,6 +2773,7 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
      *    in any pass switches only the chain off and finishes THIS frame with the plain AO image, so a bad shader can never take AO down. */
     if (use_custom) {
         const float t_now = (float)since_s();
+        fxu_tick(t_now);                                  /* host-supplied uniforms of the .fx files */
         if (R.tex_lut) bind_tex(LUT_UNIT, R.tex_lut);     /* uLut: stays bound for every pass of the chain */
         GLuint prev = R.tex_ao[0];                        /* uScene / BackBuffer of the next image pass */
         int bad = -1;                                     /* index of the pass that raised a GL error */
@@ -2778,6 +2788,7 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
             if (to_tex && (!ft->fbo || rt_n >= c.fx_max_rt)) continue;     /* its texture stays as it is (black); prev stays */
             if (to_tex) rt_n++;
             gl.UseProgram(cp->prog);
+            fxu_apply_pass(i);                               /* changed slider values + host-supplied uniforms */
             gl.Uniform1i(cp->uDepth, 0);
             gl.Uniform1i(cp->uInput, 1);
             gl.Uniform1i(cp->uScene, 2);
@@ -2993,6 +3004,8 @@ static int touches_active(id ev) {
     }
     return active;
 }
+
+#include "resa_fx_panel.h"   /* the UIKit slider panel */
 #endif /* !RESA_TEST */
 
 /* ------------------------------------------------------------------ the gesture state machine (pure, unit-tested on Linux)
@@ -3003,6 +3016,7 @@ static int touches_active(id ev) {
 typedef struct { int st; uint64_t t0; } Gest;
 #define GEST_HOLD_US 1200000ull
 #define GEST_MAX_US  20000000ull
+#define GEST_PANEL_US 3000000ull
 
 static int gest_feed(Gest *g, int active, int need, uint64_t t) {
     switch (g->st) {
@@ -3014,7 +3028,7 @@ static int gest_feed(Gest *g, int active, int need, uint64_t t) {
         g->st = active > 0 ? 2 : 0;
         uint64_t dt = t - g->t0;
         if (dt > GEST_MAX_US) return 0;
-        return dt >= GEST_HOLD_US ? 2 : 1;
+        return dt >= GEST_PANEL_US ? 3 : (dt >= GEST_HOLD_US ? 2 : 1);
     }
     default:
         if (active == 0) g->st = 0;
@@ -3028,6 +3042,7 @@ static Gest g_gest;                                       /* main thread only */
 static void gesture_apply(int act) {
     if (act == 1) ao_toggle_user();
     else if (act == 2) ao_cycle_view();
+    else if (act == 3) panel_toggle();
 }
 
 static void hk_sendEvent(id self, SEL cmd, id ev) {
