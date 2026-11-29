@@ -1905,15 +1905,30 @@ static void lut_sync(void) {
     else logf_("lut: neutral %dx%d LUT in use\n", w, h);
 }
 
-/* Returns 1 if a custom chain is active afterwards, 0 if not (the built-in composite is used).  Cheap when nothing changed: one stat() per file. */
 #include "resa_fx_api.h"
+
+/* "*.fx" (any case) is a ReShade effect and goes through the bridge; every other name is a .frag-style body (custom_load_file). */
+static int is_fx_name(const char *n) {
+    const size_t l = strlen(n);
+    return l > 3 && n[l - 3] == '.' && (n[l - 2] | 32) == 'f' && (n[l - 1] | 32) == 'x';
+}
+
+/* Does the host give this uniform its default?  It needs a value (the bridge fills FxUniformDesc.init for every non-array uniform) and an entry
+ * point in GLFN.  One rule for fx_apply_uniforms (which uploads) and load_fx_file (which counts), so the two cannot disagree. */
+static int fx_uniform_settable(const FxUniformDesc *u) {
+    if (u->array_len > 0 || !u->has_init) return 0;
+    if (u->base == FXU_FLOAT) return u->cols == 1 ? (u->rows >= 1 && u->rows <= 4) : (u->cols == 4 && u->rows == 4);
+    if (u->base == FXU_INT || u->base == FXU_BOOL) return u->cols == 1 && (u->rows == 1 || u->rows == 2);   /* uint: no Uniform*ui in GLFN, and a signed call on a uint is a GL error */
+    return 0;
+}
 
 /* The effect's own uniforms (everything that is not a sampler).  The bridge leaves every non-array uniform with a value in FxUniformDesc.init (the
  * .fx initializer, else 0 / 1 / identity) and the converted GLSL has plain uniforms named FxUniformDesc.glname.  A freshly linked program has all of
  * them at 0, which switches off every strength, colour and matrix of an effect, so each pass gets its defaults right after the link (program values
  * persist: nothing to do per frame).  Only entry points of GLFN are used: float, vec2..4, mat4, int, bool, ivec2, bvec2.  Anything else (uint, ivec3/4,
- * mat2/mat3, arrays) stays at the GL default and is counted in *skipped (active uniforms only).  The words are raw IEEE floats / ints; a 4x4 matrix goes
- * in as it is (HLSL row i == GLSL column i, the mapping that turns mul(a, b) into b * a).  Leaves `pr` in use.  Returns how many uniforms were set. */
+ * mat2/mat3, arrays) stays at the GL default and is counted in *skipped (active uniforms only; fx_uniform_settable is the rule).  The words are raw
+ * IEEE floats / ints; a 4x4 matrix goes in as it is (HLSL row i == GLSL column i, the mapping that turns mul(a, b) into b * a).  Leaves `pr` in use.
+ * Returns how many uniforms were set. */
 static int fx_apply_uniforms(GLuint pr, const FxModule *mod, int *skipped) {
     int n = 0;
     if (!mod->uni || mod->nuni <= 0) return 0;
@@ -1923,86 +1938,112 @@ static int fx_apply_uniforms(GLuint pr, const FxModule *mod, int *skipped) {
         if (!u->glname[0]) continue;
         const GLint loc = gl.GetUniformLocation(pr, u->glname);
         if (loc < 0) continue;                                        /* this pass does not use it: the linker dropped it */
-        if (u->array_len > 0 || !u->has_init) { (*skipped)++; continue; }
+        if (!fx_uniform_settable(u)) { (*skipped)++; continue; }
         GLfloat f[16];
         GLint   v[2];
         memcpy(f, u->init, sizeof f);                                 /* FxUniformDesc.init: 16 raw 32-bit words */
         memcpy(v, u->init, sizeof v);
         if (u->base == FXU_BOOL) { v[0] = v[0] != 0; v[1] = v[1] != 0; }
-        int done = 1;
         if (u->base == FXU_FLOAT) {
-            if (u->cols == 1 && u->rows == 1)      gl.Uniform1fv(loc, 1, f);
-            else if (u->cols == 1 && u->rows == 2) gl.Uniform2fv(loc, 1, f);
-            else if (u->cols == 1 && u->rows == 3) gl.Uniform3fv(loc, 1, f);
-            else if (u->cols == 1 && u->rows == 4) gl.Uniform4fv(loc, 1, f);
-            else if (u->cols == 4 && u->rows == 4) gl.UniformMatrix4fv(loc, 1, 0, f);
-            else done = 0;
-        } else if (u->base == FXU_INT || u->base == FXU_BOOL) {       /* uint: no Uniform*ui in GLFN, and a signed call on a uint is a GL error */
-            if (u->cols == 1 && u->rows == 1)      gl.Uniform1i(loc, v[0]);
-            else if (u->cols == 1 && u->rows == 2) gl.Uniform2i(loc, v[0], v[1]);
-            else done = 0;
-        } else done = 0;
-        if (done) n++; else (*skipped)++;
+            if (u->cols == 4 && u->rows == 4) gl.UniformMatrix4fv(loc, 1, 0, f);
+            else if (u->rows == 1)            gl.Uniform1fv(loc, 1, f);
+            else if (u->rows == 2)            gl.Uniform2fv(loc, 1, f);
+            else if (u->rows == 3)            gl.Uniform3fv(loc, 1, f);
+            else                              gl.Uniform4fv(loc, 1, f);
+        } else {                                                      /* int / bool, 1 or 2 components */
+            if (u->rows == 1) gl.Uniform1i(loc, v[0]);
+            else              gl.Uniform2i(loc, v[0], v[1]);
+        }
+        n++;
     }
     return n;
 }
 
-static int load_fx_file(const CFileSig *sg) {
-    FxCompileReq req = {0};
+/* One ReShade-FX file (.fx): the bridge compiles it, then every pass of the module becomes one slot of the chain (g_cp), appended after what is there.
+ * Returns 1 when every pass was built and wired, 0 on any failure (it has logged why; the caller drops the whole chain: all or nothing).  The FxModule
+ * is released before this returns, on every path, so everything ao_frame needs later (program, uniform locations, CPASS_TEX_* per sampler) is copied
+ * out of it here.  `vs` (the shared vertex shader of the .frag path) is not used: an FX pass brings its own, FxPassDesc.vs, whose varyings are the ones
+ * its pixel shader reads.  The bridge opens the file itself (BOM, #include through the include directory g_dir), so no bytes are read here. */
+static int load_fx_file(GLuint vs, const CFileSig *sg) {
+    (void)vs;
+    if (sg->size <= 0 || sg->size > CUSTOM_MAX_BYTES) {
+        logf_("custom shader: '%s' is %lld bytes (allowed 1..%d) - the built-in look stays\n", sg->name, sg->size, CUSTOM_MAX_BYTES);
+        return 0;
+    }
     char path[CUSTOM_PATH_MAX];
     snprintf(path, sizeof path, "%s/%s", g_dir, sg->name);
-    req.path = path;
-    req.w = R.w;
-    req.h = R.h;
 
+    FxCompileReq req = {0};
     const char *incs[] = { g_dir, NULL };
-    req.inc = incs;
+    req.path = path;
+    req.inc  = incs;
+    req.w    = R.w;                                   /* BUFFER_WIDTH / BUFFER_HEIGHT: load_custom_shader() only gets here once R.ok says these are set */
+    req.h    = R.h;
 
     FxModule mod = {0};
     char err[1024] = {0};
-
     logf_("ReShade FX: Compiling %s...\n", sg->name);
-    if (!fxb_compile(&req, &mod, err, sizeof(err))) {
+    if (!fxb_compile(&req, &mod, err, sizeof err)) {
         logf_("ReShade FX: '%s' FAILED to compile:\n%s\n", sg->name, err);
+        fxm_free(&mod);                               /* the bridge leaves *out zeroed on failure; this keeps it so whatever a bridge does */
         return 0;
     }
-
     logf_("ReShade FX: '%s' compiled OK. %d passes.\n", sg->name, mod.npass);
 
-    int loaded = 0, overflow = 0, uploads = 0, skipped = 0;
-    for (int i = 0; i < mod.npass; i++) {
-        if (g_cp_n >= CUSTOM_MAX_PASSES) { overflow = 1; break; }       /* an effect is never cut short silently (it used to be: 9 passes + custom.frag > 8 slots) */
-        FxPassDesc *p = &mod.pass[i];
-
-        GLuint vs = compile_shader(GLC_VERTEX_SHADER, p->vs, p->name);
-        GLuint fs = compile_shader(GLC_FRAGMENT_SHADER, p->ps, p->name);
-        if (!vs || !fs) {
-            if(vs) gl.DeleteShader(vs);
-            if(fs) gl.DeleteShader(fs);
-            continue;
+    int ok = 1, loaded = 0, uploads = 0, skipped = 0;
+    for (int i = 0; ok && i < mod.npass; i++) {
+        const FxPassDesc *p = &mod.pass[i];
+        if (g_cp_n >= CUSTOM_MAX_PASSES) {            /* an effect is never cut short silently */
+            logf_("custom shader: '%s' needs more than %d passes in total - the built-in look stays\n", sg->name, CUSTOM_MAX_PASSES);
+            ok = 0;
+            break;
+        }
+        char label[CUSTOM_NAME_MAX + 64];
+        snprintf(label, sizeof label, "%s pass %d/%d%s%s%s", sg->name, i + 1, mod.npass, p->name[0] ? " '" : "", p->name, p->name[0] ? "'" : "");
+        if (!p->vs || !p->ps) {
+            logf_("ReShade FX: %s has no shader source - the built-in look stays\n", label);
+            ok = 0;
+            break;
         }
 
+        char stage[sizeof label + 16];
+        snprintf(stage, sizeof stage, "%s (vertex)", label);
+        GLuint fv = compile_shader(GLC_VERTEX_SHADER, p->vs, stage);          /* on failure it logs the driver's message */
+        snprintf(stage, sizeof stage, "%s (pixel)", label);
+        GLuint ff = fv ? compile_shader(GLC_FRAGMENT_SHADER, p->ps, stage) : 0;
+        if (!fv || !ff) {
+            if (fv) gl.DeleteShader(fv);
+            ok = 0;
+            break;
+        }
         GLuint pr = gl.CreateProgram();
-        gl.AttachShader(pr, vs);
-        gl.AttachShader(pr, fs);
+        if (!pr) {
+            logf_("ReShade FX: %s: glCreateProgram failed\n", label);
+            gl.DeleteShader(fv);
+            gl.DeleteShader(ff);
+            ok = 0;
+            break;
+        }
+        gl.AttachShader(pr, fv);
+        gl.AttachShader(pr, ff);
         gl.LinkProgram(pr);
-        gl.DeleteShader(vs);
-        gl.DeleteShader(fs);
-
+        gl.DeleteShader(fv);                                                  /* stay alive inside the program, freed with it */
+        gl.DeleteShader(ff);
         GLint lk = 0;
         gl.GetProgramiv(pr, GLC_LINK_STATUS, &lk);
         if (!lk) {
             char lg[1024] = {0};
             GLsizei ln = 0;
             gl.GetProgramInfoLog(pr, sizeof lg - 1, &ln, lg);
-            logf_("ReShade FX: %s pass %d ('%s') FAILED to link - the pass is skipped:\n%s\n", sg->name, i, p->name, lg);
+            logf_("ReShade FX: %s FAILED to link:\n%s\n", label, lg);
             gl.DeleteProgram(pr);
-            continue;
+            ok = 0;
+            break;
         }
 
-        CPass *cp = &g_cp[g_cp_n++];
+        CPass *cp = &g_cp[g_cp_n];
         memset(cp, 0, sizeof *cp);
-        cp->prog = pr;
+        cp->prog   = pr;
         cp->uScene = gl.GetUniformLocation(pr, "uScene");
         cp->uInput = gl.GetUniformLocation(pr, "uInput");
         cp->uDepth = gl.GetUniformLocation(pr, "uDepth");
@@ -2010,22 +2051,32 @@ static int load_fx_file(const CFileSig *sg) {
         cp->uSize  = gl.GetUniformLocation(pr, "uSize");
         cp->uTime  = gl.GetUniformLocation(pr, "uTime");
         cp->uLut   = gl.GetUniformLocation(pr, "uLut");
-        snprintf(cp->label, sizeof cp->label, "%s pass %d", sg->name, i);
+        snprintf(cp->label, sizeof cp->label, "%s", label);
+        g_cp_n++;                                     /* from here the chain owns the program: custom_drop() deletes it if anything below fails */
         loaded++;
-        uploads += fx_apply_uniforms(pr, &mod, &skipped);               /* the effect's uniforms: the bridge's defaults, see fx_apply_uniforms */
+        uploads += fx_apply_uniforms(pr, &mod, &skipped);                     /* the effect's uniforms: the bridge's defaults, see fx_apply_uniforms */
 
-        /* the samplers: FxBind.tex indexes FxModule.tex, whose FxTexDesc.semantic says what the sampler reads.  Neither survives fxm_free(),
-         * so what ao_frame needs (uniform location + CPASS_TEX_*) is resolved here, once. */
-        for (int b = 0; b < p->nbind && cp->nbind < CPASS_FX_MAX; b++) {
+        /* the samplers: FxBind.tex indexes FxModule.tex, whose FxTexDesc.semantic says what the sampler reads.  Neither survives fxm_free(), so what
+         * ao_frame needs (uniform location + CPASS_TEX_*) is resolved here, once; wired sampler b is read from unit CPASS_FX_UNIT0 + b. */
+        char sems[160];
+        size_t sl = 0;
+        sems[0] = 0;
+        for (int b = 0; b < p->nbind; b++) {
             const FxBind *fb = &p->bind[b];
             const GLint loc = gl.GetUniformLocation(pr, fb->name);
-            if (loc < 0) {                                              /* the sampler is not in the linked program (unused / optimised out) */
+            if (loc < 0) {                                                    /* not in the linked program (unused / optimised out): nothing to wire */
                 logf_("ReShade FX: %s sampler '%s' is not an active uniform of the linked program - not wired\n", cp->label, fb->name);
                 continue;
             }
             if (fb->tex < 0 || fb->tex >= mod.ntex) {
-                logf_("ReShade FX: %s sampler '%s' has texture index %d, the module has %d textures - NOT wired\n", cp->label, fb->name, fb->tex, mod.ntex);
-                continue;
+                logf_("ReShade FX: %s sampler '%s' has texture index %d, the module has %d textures - the built-in look stays\n", cp->label, fb->name, fb->tex, mod.ntex);
+                ok = 0;
+                break;
+            }
+            if (cp->nbind >= CPASS_FX_MAX) {
+                logf_("ReShade FX: %s samples more than %d textures (CPASS_FX_MAX) - the built-in look stays\n", cp->label, CPASS_FX_MAX);
+                ok = 0;
+                break;
             }
             const int fsem = mod.tex[fb->tex].semantic;
             const int slot = cp->nbind;
@@ -2036,33 +2087,44 @@ static int load_fx_file(const CFileSig *sg) {
             cp->bind[slot].sem       = sem;
             cp->bind[slot].custom_id = sem == CPASS_TEX_CUSTOM ? fb->tex : -1;
             cp->nbind++;
+
+            char one[24];
+            if (sem == CPASS_TEX_CUSTOM) snprintf(one, sizeof one, "Custom#%d", fb->tex);
+            else                         snprintf(one, sizeof one, "%s", sem == CPASS_TEX_BACKBUFFER ? "BackBuffer" : "Depth");
+            sl += (size_t)snprintf(sems + sl, sizeof sems - sl, "%s%s", slot ? ", " : "", one);
+            if (sl >= sizeof sems) sl = sizeof sems - 1;
+
             logf_("ReShade FX: %s sampler '%s' sem=%d loc=%d -> unit %d\n", cp->label, fb->name, sem, loc, CPASS_FX_UNIT0 + slot);
             if (sem == CPASS_TEX_CUSTOM)
                 logf_("ReShade FX: %s sampler '%s' reads the effect's own texture '%s', which this host does not create - it samples black\n",
                       cp->label, fb->name, mod.tex[fb->tex].name);
         }
-        if (cp->nbind < p->nbind)
-            logf_("ReShade FX: %s: %d of %d samplers wired (limit CPASS_FX_MAX=%d; the rest are not in the program or beyond the limit)\n", cp->label, cp->nbind, p->nbind, CPASS_FX_MAX);
+        if (!ok) break;
+        logf_("fx pass %d/%d '%s': nbind=%d [%s]\n", i + 1, mod.npass, p->name, cp->nbind, sems);
         if (p->rt[0] >= 0 && p->rt[0] < mod.ntex)
-            logf_("ReShade FX: %s ('%s') renders into the effect texture '%s', which this host does not create - the pass is drawn into the chain's image instead\n",
-                  cp->label, p->name, mod.tex[p->rt[0]].name);
+            logf_("ReShade FX: %s renders into the effect texture '%s', which this host does not create - the pass is drawn into the chain's image instead\n",
+                  cp->label, mod.tex[p->rt[0]].name);
         if (p->vp_w || p->vp_h || p->blend)
-            logf_("ReShade FX: %s ('%s') asks for viewport %dx%d / blend %d, which this host does not apply\n", cp->label, p->name, p->vp_w, p->vp_h, p->blend);
+            logf_("ReShade FX: %s asks for viewport %dx%d / blend %d, which this host does not apply\n", cp->label, p->vp_w, p->vp_h, p->blend);
     }
 
     logf_("custom shader: %s pass count: %d compiled, %d loaded, chain %d/%d slots\n", sg->name, mod.npass, loaded, g_cp_n, CUSTOM_MAX_PASSES);
-    logf_("ReShade FX: %s uniform defaults: %d declared, %d uploads over %d passes, %d active but left at 0 (array / uint / ivec3-4 / mat2-3: no entry point)\n",
-          sg->name, mod.nuni, uploads, loaded, skipped);
-    fxm_free(&mod);
-    if (overflow) {
-        logf_("custom shader: '%s' needs more than %d passes in total - the built-in look stays\n", sg->name, CUSTOM_MAX_PASSES);
-        return 0;
+    if (ok) {                                                                 /* logged once per file: what got a default and what stays at the GL's 0 */
+        int n_init = 0;
+        for (int u = 0; u < mod.nuni; u++) if (fx_uniform_settable(&mod.uni[u])) n_init++;
+        logf_("uniform defaults: %d uniforms initialized, %d unsupported (zeroed)  [%s: %d declared, %d uploads over %d passes, %d active ones left at the GL default 0 (arrays / uint / ivec3-4 / mat2-3 have no entry point)]\n",
+              n_init, mod.nuni - n_init, sg->name, mod.nuni, uploads, loaded, skipped);
     }
-    return 1;
+    fxm_free(&mod);
+    return ok;
 }
 
+/* Returns 1 if a custom chain is active afterwards, 0 if not (the built-in composite is used).  Cheap when nothing changed: one stat() per file. */
 static int load_custom_shader(GLuint vs) {
     if (!vs) return 0;
+    if (!R.ok) return 0;                              /* R.w / R.h (the BUFFER_WIDTH / BUFFER_HEIGHT an .fx is compiled with) are only valid once the sized objects exist, and
+                                                       * res_ensure() calls us before it has built them on the very first frame.  Nothing is recorded yet (no signature), so
+                                                       * the next custom_poll(), about a second later, loads the chain. */
     char names[CUSTOM_MAX_FILES][CUSTOM_NAME_MAX];
     const int total = custom_names(g_cfg.custom_shader_file, names, CUSTOM_MAX_FILES);
     const int nf = total < CUSTOM_MAX_FILES ? total : CUSTOM_MAX_FILES;
@@ -2109,11 +2171,7 @@ static int load_custom_shader(GLuint vs) {
 
     int ok = 1;
     for (int i = 0; ok && i < nf; i++) {
-        if (strstr(sig[i].name, ".fx")) {
-            ok = load_fx_file(&sig[i]);
-        } else {
-            ok = custom_load_file(vs, &sig[i]);
-        }
+        ok = is_fx_name(sig[i].name) ? load_fx_file(vs, &sig[i]) : custom_load_file(vs, &sig[i]);     /* both append to g_cp, under the CUSTOM_MAX_PASSES cap */
     }
     if (ok && gl_err_drain("custom shader load", 1)) {
         logf_("custom shader: GL error while setting it up - the built-in look stays\n");
@@ -2253,7 +2311,7 @@ static int res_ensure(void *ctx, int w, int h, const DFmt *df) {
     if (ctx) R.ctx = ctx;
     if (!R.ao.prog || !R.blur.prog || !R.comp.prog) {
         if (!res_build_programs(&R)) { res_free_all(&R); ao_die("shader build failed (see the shader log above)"); return 0; }
-        if (g_cfg.use_custom_shader) {                   /* programs are ready: build the custom chain against the same vertex shader */
+        if (g_cfg.use_custom_shader) {                   /* programs are ready, the sized objects are not (R.ok = 0): this returns at once, custom_poll() builds the chain (same vertex shader) a second later */
             g_custom_next_us = now_us() + 1000000ull;
             load_custom_shader(R.vs);
         }
@@ -2497,7 +2555,7 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
                 GLuint tex = cp->bind[b].sem == CPASS_TEX_BACKBUFFER ? prev
                            : cp->bind[b].sem == CPASS_TEX_DEPTH      ? R.tex_depth
                            : 0;                                        /* custom FX tex not created here */
-                gl.Uniform1i(cp->bind[b].loc, unit);
+                if (cp->bind[b].loc >= 0) gl.Uniform1i(cp->bind[b].loc, unit);
                 bind_tex(unit, tex);
             }
             draw_into(i == n_custom - 1 ? sc->fbo : R.fbo_pp[i & 1], w, h);
