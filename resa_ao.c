@@ -331,6 +331,7 @@ typedef struct {
     int   verbose;
     int   fx_show;         /* -1 = off; N = show effect texture #N (see the "fx tex #N" lines in the log) instead of the final image */
     int   fx_max_rt;       /* draw at most this many effect-texture passes (bisecting aid); 99 = all */
+    int   open_panel;      /* 1 = open the FX slider panel, 0 = close it (resa_ao.ini: open_panel=) */
 } Cfg;
 
 static Cfg g_cfg;
@@ -365,6 +366,7 @@ static void cfg_defaults(Cfg *c) {
     c->verbose = 0;
     c->fx_show = -1;
     c->fx_max_rt = 99;
+    c->open_panel = 0;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -395,6 +397,7 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "ssr_steps"))     c->ssr_steps = clampi_(i, 4, 64);
     else if (!strcmp(k, "fx_show"))      c->fx_show = clampi_(i, -1, 63);
     else if (!strcmp(k, "fx_max_rt"))    c->fx_max_rt = clampi_(i, 0, 99);
+    else if (!strcmp(k, "open_panel"))   c->open_panel = i ? 1 : 0;
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -465,9 +468,12 @@ static const char CFG_DEFAULT_TEXT[] =
     "; fx_max_rt=N draws only the first N passes that render into effect textures (99 = all): for finding which pass breaks the picture.\n"
     "fx_show=-1\n"
     "fx_max_rt=99\n"
+    "; 1 = open the FX slider panel, 0 = close it (no gesture needed; the gesture is a 2 s five-finger hold)\n"
+    "open_panel=0\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
+static void panel_request(int open);          /* resa_fx_panel.h (iOS) / stub (test build) */
 static void cfg_load(int announce) {
     char path[700];
     snprintf(path, sizeof path, "%s/resa_ao.ini", g_dir);
@@ -504,6 +510,7 @@ static void cfg_load(int announce) {
     if (c.fade_end <= c.fade_start + 1.0f) c.fade_end = c.fade_start + 1.0f;
     g_cfg = c;
     atomic_store(&g_view_override, -1);                 /* an edited ini wins over the gesture */
+    { static int prev_open; if (c.open_panel != prev_open) { prev_open = c.open_panel; panel_request(c.open_panel); } }
     if (announce)
         logf_("config: view=%d radius=%.2f intensity=%.2f power=%.2f bias=%.3f samples=%d blur=%d/%.0f max_px=%d min_px=%.1f fade=%.0f..%.0f "
               "lum_protect=%.2f compare=%d touch=%d(%d fingers) ssr=%.2f/%.1fm/%d steps\n",
@@ -3016,7 +3023,7 @@ static int touches_active(id ev) {
 typedef struct { int st; uint64_t t0; } Gest;
 #define GEST_HOLD_US 1200000ull
 #define GEST_MAX_US  20000000ull
-#define GEST_PANEL_US 3000000ull
+#define GEST_PANEL_US 2000000ull
 
 static int gest_feed(Gest *g, int active, int need, uint64_t t) {
     switch (g->st) {
@@ -3091,6 +3098,7 @@ static void note_context(void) {
 }
 #else
 static void note_context(void) { }
+static void panel_request(int open) { (void)open; }
 #endif
 
 /* ------------------------------------------------------------------ the GL hooks */
