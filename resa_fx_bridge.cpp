@@ -40,6 +40,9 @@
 #include <utility>
 #include <vector>
 
+#include <dirent.h>
+#include <strings.h>
+
 #include "effect_module.hpp"
 #include "effect_preprocessor.hpp"
 #include "effect_parser.hpp"
@@ -607,14 +610,38 @@ void fxb_uniform_defaults(FxModule &m)
 
 /* #include reader for the preprocessor (set_include_callbacks in fxb_build): DuckStation's default one segfaults.
  * exists = the file can be opened, read = its whole content, byte for byte. */
+/* Windows ignores the case of a file name, so effects written there say  #include "Reshade.fxh"  for ReShade.fxh.  iOS does not: when the exact
+ * spelling is not there, look for the same name in that directory without regard to case. */
+static bool fxb_ci_path(const std::string &path, std::string &out)
+{
+    const size_t slash = path.find_last_of('/');
+    const std::string dir  = slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+    const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    bool found = false;
+    while (struct dirent *de = readdir(d)) {
+        if (strcasecmp(de->d_name, base.c_str()) == 0) { out = dir + "/" + de->d_name; found = true; break; }
+    }
+    closedir(d);
+    return found;
+}
+
 static bool fxb_include_exists(const std::string &path) {
     std::ifstream f(path.c_str());
-    return f.good();
+    if (f.good()) return true;
+    std::string alt;
+    return fxb_ci_path(path, alt);
 }
 
 static bool fxb_include_read(const std::string &path, std::string &content) {
     std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
+    if (!f) {
+        std::string alt;
+        if (!fxb_ci_path(path, alt)) return false;
+        f.open(alt, std::ios::binary);
+        if (!f) return false;
+    }
     content.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     return true;
 }
