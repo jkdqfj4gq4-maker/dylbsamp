@@ -39,7 +39,7 @@
  *                                               //@pass name   (a line of its own inside a file) starts a new pass; whatever stands
  *                                               before the first marker is shared by all the passes of that file
  *                           uScene = what the previous pass drew (first pass: AO + reflections), uInput = the image that entered the
- *                           chain (the same for every pass), uDepth = depth.  At most 8 files and 8 passes in all.
+ *                           chain (the same for every pass), uDepth = depth.  At most 8 files and 16 passes in all.
  *                           SHADERTOY (v1.4):   a Shadertoy "Image" shader pastes in as it is: void mainImage(out vec4, in vec2) plus
  *                                               iChannel0 (= uScene), iChannel1 (= uInput), iChannel2 (= uDepth), iChannel3 (= uLut),
  *                                               iResolution, iTime, iFrame, iTimeDelta, iMouse (always 0), iDate, texture2D() ...  The loader
@@ -208,6 +208,11 @@ typedef char          GLchar;
     X(void,     Uniform2i,              (GLint, GLint, GLint)) \
     X(void,     Uniform3f,              (GLint, GLfloat, GLfloat, GLfloat)) \
     X(void,     Uniform4f,              (GLint, GLfloat, GLfloat, GLfloat, GLfloat)) \
+    X(void,     Uniform1fv,             (GLint, GLsizei, const GLfloat *)) \
+    X(void,     Uniform2fv,             (GLint, GLsizei, const GLfloat *)) \
+    X(void,     Uniform3fv,             (GLint, GLsizei, const GLfloat *)) \
+    X(void,     Uniform4fv,             (GLint, GLsizei, const GLfloat *)) \
+    X(void,     UniformMatrix4fv,       (GLint, GLsizei, GLboolean, const GLfloat *)) \
     X(void,     Viewport,               (GLint, GLint, GLsizei, GLsizei)) \
     X(void,     DepthMask,              (GLboolean)) \
     X(void,     ColorMask,              (GLboolean, GLboolean, GLboolean, GLboolean)) \
@@ -430,7 +435,7 @@ static const char CFG_DEFAULT_TEXT[] =
     "; on top of AO + reflections.  1 = on.  They reload by themselves about once a second when you save a file.  If one has an error\n"
     "; the normal look stays and resa_ao_log.txt shows file, pass and line.  One file = one pass.  Several files (comma separated) run\n"
     "; one after the other, e.g.  custom_shader=dof.frag, grain.frag  and a file can hold several passes itself: start each one with a\n"
-    "; line  //@pass name  (at most 8 passes in all).  Write the file name(s) alone, nothing after them on the line.\n"
+    "; line  //@pass name  (at most 16 passes in all).  Write the file name(s) alone, nothing after them on the line.\n"
     "; Shadertoy shaders paste in unchanged (void mainImage + iChannel0 / iResolution / iTime ...): the loader writes main() itself.\n"
     "use_custom_shader=0\n"
     "custom_shader=custom.frag\n"
@@ -1463,7 +1468,7 @@ static void lut_forget(void) { memset(&g_lut, 0, sizeof g_lut); }          /* th
 #define CUSTOM_PATH_MAX    760
 #define CUSTOM_MAX_BYTES   (256 * 1024)          /* per file */
 #define CUSTOM_MAX_FILES   8
-#define CUSTOM_MAX_PASSES  8                     /* in total, over all files */
+#define CUSTOM_MAX_PASSES  16                    /* in total, over all files.  custom.frag + a 9-pass .fx = 10 slots; with 8 the loader stopped after the 7th .fx pass */
 #define CUSTOM_NAME_MAX    128
 
 enum { CPASS_TEX_BACKBUFFER = 1, CPASS_TEX_DEPTH = 2, CPASS_TEX_CUSTOM = 3 };   /* what a ReShade-FX sampler reads, resolved by load_fx_file */
@@ -1903,6 +1908,45 @@ static void lut_sync(void) {
 /* Returns 1 if a custom chain is active afterwards, 0 if not (the built-in composite is used).  Cheap when nothing changed: one stat() per file. */
 #include "resa_fx_api.h"
 
+/* The effect's own uniforms (everything that is not a sampler).  The bridge leaves every non-array uniform with a value in FxUniformDesc.init (the
+ * .fx initializer, else 0 / 1 / identity) and the converted GLSL has plain uniforms named FxUniformDesc.glname.  A freshly linked program has all of
+ * them at 0, which switches off every strength, colour and matrix of an effect, so each pass gets its defaults right after the link (program values
+ * persist: nothing to do per frame).  Only entry points of GLFN are used: float, vec2..4, mat4, int, bool, ivec2, bvec2.  Anything else (uint, ivec3/4,
+ * mat2/mat3, arrays) stays at the GL default and is counted in *skipped (active uniforms only).  The words are raw IEEE floats / ints; a 4x4 matrix goes
+ * in as it is (HLSL row i == GLSL column i, the mapping that turns mul(a, b) into b * a).  Leaves `pr` in use.  Returns how many uniforms were set. */
+static int fx_apply_uniforms(GLuint pr, const FxModule *mod, int *skipped) {
+    int n = 0;
+    if (!mod->uni || mod->nuni <= 0) return 0;
+    gl.UseProgram(pr);
+    for (int i = 0; i < mod->nuni; i++) {
+        const FxUniformDesc *u = &mod->uni[i];
+        if (!u->glname[0]) continue;
+        const GLint loc = gl.GetUniformLocation(pr, u->glname);
+        if (loc < 0) continue;                                        /* this pass does not use it: the linker dropped it */
+        if (u->array_len > 0 || !u->has_init) { (*skipped)++; continue; }
+        GLfloat f[16];
+        GLint   v[2];
+        memcpy(f, u->init, sizeof f);                                 /* FxUniformDesc.init: 16 raw 32-bit words */
+        memcpy(v, u->init, sizeof v);
+        if (u->base == FXU_BOOL) { v[0] = v[0] != 0; v[1] = v[1] != 0; }
+        int done = 1;
+        if (u->base == FXU_FLOAT) {
+            if (u->cols == 1 && u->rows == 1)      gl.Uniform1fv(loc, 1, f);
+            else if (u->cols == 1 && u->rows == 2) gl.Uniform2fv(loc, 1, f);
+            else if (u->cols == 1 && u->rows == 3) gl.Uniform3fv(loc, 1, f);
+            else if (u->cols == 1 && u->rows == 4) gl.Uniform4fv(loc, 1, f);
+            else if (u->cols == 4 && u->rows == 4) gl.UniformMatrix4fv(loc, 1, 0, f);
+            else done = 0;
+        } else if (u->base == FXU_INT || u->base == FXU_BOOL) {       /* uint: no Uniform*ui in GLFN, and a signed call on a uint is a GL error */
+            if (u->cols == 1 && u->rows == 1)      gl.Uniform1i(loc, v[0]);
+            else if (u->cols == 1 && u->rows == 2) gl.Uniform2i(loc, v[0], v[1]);
+            else done = 0;
+        } else done = 0;
+        if (done) n++; else (*skipped)++;
+    }
+    return n;
+}
+
 static int load_fx_file(const CFileSig *sg) {
     FxCompileReq req = {0};
     char path[CUSTOM_PATH_MAX];
@@ -1925,8 +1969,9 @@ static int load_fx_file(const CFileSig *sg) {
 
     logf_("ReShade FX: '%s' compiled OK. %d passes.\n", sg->name, mod.npass);
 
+    int loaded = 0, overflow = 0, uploads = 0, skipped = 0;
     for (int i = 0; i < mod.npass; i++) {
-        if (g_cp_n >= CUSTOM_MAX_PASSES) break;
+        if (g_cp_n >= CUSTOM_MAX_PASSES) { overflow = 1; break; }       /* an effect is never cut short silently (it used to be: 9 passes + custom.frag > 8 slots) */
         FxPassDesc *p = &mod.pass[i];
 
         GLuint vs = compile_shader(GLC_VERTEX_SHADER, p->vs, p->name);
@@ -1966,6 +2011,8 @@ static int load_fx_file(const CFileSig *sg) {
         cp->uTime  = gl.GetUniformLocation(pr, "uTime");
         cp->uLut   = gl.GetUniformLocation(pr, "uLut");
         snprintf(cp->label, sizeof cp->label, "%s pass %d", sg->name, i);
+        loaded++;
+        uploads += fx_apply_uniforms(pr, &mod, &skipped);               /* the effect's uniforms: the bridge's defaults, see fx_apply_uniforms */
 
         /* the samplers: FxBind.tex indexes FxModule.tex, whose FxTexDesc.semantic says what the sampler reads.  Neither survives fxm_free(),
          * so what ao_frame needs (uniform location + CPASS_TEX_*) is resolved here, once. */
@@ -2003,7 +2050,14 @@ static int load_fx_file(const CFileSig *sg) {
             logf_("ReShade FX: %s ('%s') asks for viewport %dx%d / blend %d, which this host does not apply\n", cp->label, p->name, p->vp_w, p->vp_h, p->blend);
     }
 
+    logf_("custom shader: %s pass count: %d compiled, %d loaded, chain %d/%d slots\n", sg->name, mod.npass, loaded, g_cp_n, CUSTOM_MAX_PASSES);
+    logf_("ReShade FX: %s uniform defaults: %d declared, %d uploads over %d passes, %d active but left at 0 (array / uint / ivec3-4 / mat2-3: no entry point)\n",
+          sg->name, mod.nuni, uploads, loaded, skipped);
     fxm_free(&mod);
+    if (overflow) {
+        logf_("custom shader: '%s' needs more than %d passes in total - the built-in look stays\n", sg->name, CUSTOM_MAX_PASSES);
+        return 0;
+    }
     return 1;
 }
 
