@@ -16,6 +16,12 @@ typedef struct { double w, h; } FSize;             /* CGSize */
 #define PANEL_TAG_CLOSE 100000L
 #define PANEL_TAG_RESET 100001L
 #define PANEL_TAG_FX    200000L      /* + index into g_fxa_all: the on / off switch of one effect file */
+#define PANEL_TAG_BTN   300000L      /* the "floating button visible" switch */
+static void btn_set_shown(int show);                    /* resa_fx_button.h (included at the end of this file) */
+static void btn_set_invisible(int inv);
+static int  btn_is_invisible(void);
+static void h_btn_tap(id self, SEL cmd, id g);
+static void h_btn_pan(id self, SEL cmd, id g);
 
 static id       g_panel;                            /* the container view, nil = closed */
 static id       g_panel_target;                     /* instance of our ObjC target class (kept alive by this static) */
@@ -64,6 +70,7 @@ static void panel_close(void) {
     MSG(void, id, SEL)(g_panel, pn("release"));
     g_panel = nil;
     memset(g_vlabel, 0, sizeof g_vlabel);
+    btn_set_shown(1);
 }
 
 static id panel_window(void) {
@@ -85,6 +92,7 @@ static void panel_refresh_later(void) { dispatch_after_f(dispatch_time(DISPATCH_
 static void h_changed(id self, SEL cmd, id sender) {         /* value changed (live) */
     (void)self; (void)cmd;
     const long tag = MSG(long, id, SEL)(sender, pn("tag"));
+    if (tag == PANEL_TAG_BTN) { btn_set_invisible(!MSG(BOOL, id, SEL)(sender, pn("isOn"))); return; }
     if (tag >= PANEL_TAG_FX) {
         const int fi = (int)(tag - PANEL_TAG_FX);
         const BOOL on = MSG(BOOL, id, SEL)(sender, pn("isOn"));
@@ -153,6 +161,8 @@ static void panel_make_target(void) {
         class_addMethod(c, pn("changed:"), (IMP)h_changed, "v@:@");
         class_addMethod(c, pn("commit:"),  (IMP)h_commit,  "v@:@");
         class_addMethod(c, pn("button:"),  (IMP)h_button,  "v@:@");
+        class_addMethod(c, pn("btnTap:"),  (IMP)h_btn_tap, "v@:@");
+        class_addMethod(c, pn("btnPan:"),  (IMP)h_btn_pan, "v@:@");
         objc_registerClassPair(c);
     }
     g_panel_target = MSG(id, id, SEL)(MSG(id, id, SEL)((id)c, pn("alloc")), pn("init"));
@@ -178,6 +188,15 @@ static void panel_build(void) {
     g_panel_gen = atomic_load(&g_fu_gen);
     double y = 6.0;
     int shown = 0;
+    padd(sv, plabel((FRect){ 12, y + 5, pw - 90, 22 }, "Floating button visible", 13.0, 1.0));
+    {
+        id bsw = MSG(id, id, SEL, FRect)(MSG(id, id, SEL)(pc("UISwitch"), pn("alloc")), pn("initWithFrame:"), (FRect){ pw - 63, y, 51, 31 });
+        MSG(void, id, SEL, BOOL)(bsw, pn("setOn:"), btn_is_invisible() == 0);
+        ptag(bsw, PANEL_TAG_BTN);
+        ptarget(bsw, "changed:", 4096UL);
+        padd(sv, bsw);
+    }
+    y += 44;
     if (g_fxa_n > 0) {                                                       /* one switch per .fx file found in Documents */
         padd(sv, plabel((FRect){ 12, y, pw - 24, 22 }, "Effects (alphabetical = run order)", 14.0, 0.7));
         y += 28;
@@ -247,6 +266,7 @@ static void panel_build(void) {
     padd(win, root);
     g_panel = root;                                                          /* the alloc'd reference is ours; panel_close() releases it */
     logf_("panel: opened with %d uniform group(s)\n", shown);
+    btn_set_shown(0);
 }
 
 static void panel_toggle(void) {
@@ -267,3 +287,5 @@ static void panel_request(int open) {
     if (open) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 1500000000ll), dispatch_get_main_queue(), NULL, panel_run);
     else      dispatch_async_f(dispatch_get_main_queue(), NULL, panel_run);
 }
+
+#include "resa_fx_button.h"   /* the round on-screen button */
