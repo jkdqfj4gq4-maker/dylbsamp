@@ -332,6 +332,7 @@ typedef struct {
     int   fx_show;         /* -1 = off; N = show effect texture #N (see the "fx tex #N" lines in the log) instead of the final image */
     int   fx_max_rt;       /* draw at most this many effect-texture passes (bisecting aid); 99 = all */
     int   open_panel;      /* 1 = open the FX slider panel, 0 = close it (resa_ao.ini: open_panel=) */
+    int   auto_fx;         /* 1 = every *.fx in Documents joins the chain (fx_off.txt lists the ones switched off); implies use_custom_shader */
 } Cfg;
 
 static Cfg g_cfg;
@@ -367,6 +368,7 @@ static void cfg_defaults(Cfg *c) {
     c->fx_show = -1;
     c->fx_max_rt = 99;
     c->open_panel = 0;
+    c->auto_fx = 1;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -398,6 +400,7 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fx_show"))      c->fx_show = clampi_(i, -1, 63);
     else if (!strcmp(k, "fx_max_rt"))    c->fx_max_rt = clampi_(i, 0, 99);
     else if (!strcmp(k, "open_panel"))   c->open_panel = i ? 1 : 0;
+    else if (!strcmp(k, "auto_fx"))      c->auto_fx = i ? 1 : 0;
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -470,6 +473,8 @@ static const char CFG_DEFAULT_TEXT[] =
     "fx_max_rt=99\n"
     "; 1 = open the FX slider panel, 0 = close it (no gesture needed; the gesture is a 2 s five-finger hold)\n"
     "open_panel=0\n"
+    "; 1 = every .fx file in Documents is loaded by itself (alphabetical order; switch them on/off in the panel or list them in fx_off.txt)\n"
+    "auto_fx=1\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
@@ -508,6 +513,7 @@ static void cfg_load(int announce) {
         fclose(fp);
     }
     if (c.fade_end <= c.fade_start + 1.0f) c.fade_end = c.fade_start + 1.0f;
+    if (c.auto_fx) c.use_custom_shader = 1;               /* auto_fx needs the chain */
     g_cfg = c;
     atomic_store(&g_view_override, -1);                 /* an edited ini wins over the gesture */
     { static int prev_open; if (c.open_panel != prev_open) { prev_open = c.open_panel; panel_request(c.open_panel); } }
@@ -2358,6 +2364,8 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
     return ok;
 }
 
+#include "resa_fx_auto.h"   /* auto-detect of *.fx in Documents */
+
 /* Returns 1 if a custom chain is active afterwards, 0 if not (the built-in composite is used).  Cheap when nothing changed: one stat() per file. */
 static int load_custom_shader(GLuint vs) {
     if (!vs) return 0;
@@ -2365,8 +2373,9 @@ static int load_custom_shader(GLuint vs) {
                                                        * res_ensure() calls us before it has built them on the very first frame.  Nothing is recorded yet (no signature), so
                                                        * the next custom_poll(), about a second later, loads the chain. */
     char names[CUSTOM_MAX_FILES][CUSTOM_NAME_MAX];
-    const int total = custom_names(g_cfg.custom_shader_file, names, CUSTOM_MAX_FILES);
-    const int nf = total < CUSTOM_MAX_FILES ? total : CUSTOM_MAX_FILES;
+    int total = custom_names(g_cfg.custom_shader_file, names, CUSTOM_MAX_FILES);
+    int nf = total < CUSTOM_MAX_FILES ? total : CUSTOM_MAX_FILES;
+    if (g_cfg.auto_fx) nf = fxa_collect(names, nf, &total);          /* + every enabled .fx in Documents */
 
     CFileSig sig[CUSTOM_MAX_FILES];
     memset(sig, 0, sizeof sig);
@@ -2383,7 +2392,7 @@ static int load_custom_shader(GLuint vs) {
     }
     int same = g_csig_n == nf && !strcmp(g_clist, g_cfg.custom_shader_file);
     for (int i = 0; same && i < nf; i++)
-        same = sig[i].present == g_csig[i].present && sig[i].mtime == g_csig[i].mtime && sig[i].size == g_csig[i].size;
+        same = !strcmp(sig[i].name, g_csig[i].name) && sig[i].present == g_csig[i].present && sig[i].mtime == g_csig[i].mtime && sig[i].size == g_csig[i].size;
     if (same) return g_cp_n > 0;                      /* same files as last time (a broken one is reported once, not every second) */
     memcpy(g_csig, sig, sizeof sig);
     g_csig_n = nf;
