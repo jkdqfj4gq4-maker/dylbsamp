@@ -335,6 +335,11 @@ typedef struct {
     int   fx_button;       /* 1 = round on-screen button that opens the FX panel */
     int   fx_button_reset; /* 1 = put the button back at its default spot */
     int   auto_fx;         /* 1 = every *.fx in Documents joins the chain (fx_off.txt lists the ones switched off); implies use_custom_shader */
+    float fx_depth_far;      /* RESHADE_DEPTH_LINEARIZATION_FAR_PLANE for every .fx */
+    int   fx_depth_reversed; /* RESHADE_DEPTH_INPUT_IS_REVERSED */
+    int   fx_depth_log;      /* RESHADE_DEPTH_INPUT_IS_LOGARITHMIC */
+    int   fx_depth_upside_down; /* RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN */
+    float fx_depth_mult;     /* RESHADE_DEPTH_MULTIPLIER */
 } Cfg;
 
 static Cfg g_cfg;
@@ -371,6 +376,11 @@ static void cfg_defaults(Cfg *c) {
     c->fx_max_rt = 99;
     c->open_panel = 0;
     c->auto_fx = 1;
+    c->fx_depth_far = 1000.0f;
+    c->fx_depth_reversed = 1;
+    c->fx_depth_log = 0;
+    c->fx_depth_upside_down = 0;
+    c->fx_depth_mult = 1.0f;
     c->fx_button = 1;
     c->fx_button_reset = 0;
 }
@@ -405,6 +415,11 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fx_max_rt"))    c->fx_max_rt = clampi_(i, 0, 99);
     else if (!strcmp(k, "open_panel"))   c->open_panel = i ? 1 : 0;
     else if (!strcmp(k, "auto_fx"))      c->auto_fx = i ? 1 : 0;
+    else if (!strcmp(k, "fx_depth_far"))         c->fx_depth_far = clampf_(f, 1.0f, 100000.0f);
+    else if (!strcmp(k, "fx_depth_reversed"))    c->fx_depth_reversed = i ? 1 : 0;
+    else if (!strcmp(k, "fx_depth_log"))         c->fx_depth_log = i ? 1 : 0;
+    else if (!strcmp(k, "fx_depth_upside_down")) c->fx_depth_upside_down = i ? 1 : 0;
+    else if (!strcmp(k, "fx_depth_mult"))        c->fx_depth_mult = clampf_(f, 0.001f, 1000.0f);
     else if (!strcmp(k, "fx_button"))    c->fx_button = i ? 1 : 0;
     else if (!strcmp(k, "fx_button_reset")) c->fx_button_reset = i ? 1 : 0;
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
@@ -481,6 +496,14 @@ static const char CFG_DEFAULT_TEXT[] =
     "open_panel=0\n"
     "; 1 = every .fx file in Documents is loaded by itself (alphabetical order; switch them on/off in the panel or list them in fx_off.txt)\n"
     "auto_fx=1\n"
+    "; depth for ALL .fx effects (these are real ReShade's RESHADE_DEPTH_* settings; the chain reloads by itself when you change one).\n"
+    "; fx_depth_far: the distance at which depth counts as 1.0 (ReShade default 1000). Smaller = more contrast in the depth (try 50..200).\n"
+    "; fx_depth_reversed: 1 = the game stores depth reversed (near=1). A normal OpenGL depth buffer is NOT reversed, try 0.\n"
+    "fx_depth_far=1000\n"
+    "fx_depth_reversed=1\n"
+    "fx_depth_log=0\n"
+    "fx_depth_upside_down=0\n"
+    "fx_depth_mult=1\n"
     "; 1 = round FX button on screen: tap it to open the panel, drag it to move it (the panel can make it invisible; the spot still works)\n"
     "fx_button=1\n"
     "; set to 1 once to put the button back at its default spot and make it visible again, then set it back to 0\n"
@@ -2174,6 +2197,22 @@ static int fx_apply_uniforms(GLuint pr, const FxModule *mod, int *skipped) {
     return n;
 }
 
+/* ---- global depth settings: the RESHADE_DEPTH_* definitions real ReShade keeps in its preprocessor list, handed to EVERY .fx ---- */
+static char        g_fxd_buf[5][72];
+static const char *g_fxd_ptr[6];
+static char        g_fxd_sig[320], g_fxd_sig_last[320];
+static const char **fx_depth_defs(void) {
+    snprintf(g_fxd_buf[0], sizeof g_fxd_buf[0], "RESHADE_DEPTH_LINEARIZATION_FAR_PLANE=%.4f", (double)g_cfg.fx_depth_far);
+    snprintf(g_fxd_buf[1], sizeof g_fxd_buf[1], "RESHADE_DEPTH_INPUT_IS_REVERSED=%d", g_cfg.fx_depth_reversed);
+    snprintf(g_fxd_buf[2], sizeof g_fxd_buf[2], "RESHADE_DEPTH_INPUT_IS_LOGARITHMIC=%d", g_cfg.fx_depth_log);
+    snprintf(g_fxd_buf[3], sizeof g_fxd_buf[3], "RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=%d", g_cfg.fx_depth_upside_down);
+    snprintf(g_fxd_buf[4], sizeof g_fxd_buf[4], "RESHADE_DEPTH_MULTIPLIER=%.4f", (double)g_cfg.fx_depth_mult);
+    for (int i = 0; i < 5; i++) g_fxd_ptr[i] = g_fxd_buf[i];
+    g_fxd_ptr[5] = NULL;
+    snprintf(g_fxd_sig, sizeof g_fxd_sig, "%s|%s|%s|%s|%s", g_fxd_buf[0], g_fxd_buf[1], g_fxd_buf[2], g_fxd_buf[3], g_fxd_buf[4]);
+    return g_fxd_ptr;
+}
+
 /* One ReShade-FX file (.fx): the bridge compiles it, then every pass of the module becomes one slot of the chain (g_cp), appended after what is there.
  * Returns 1 when every pass was built and wired, 0 on any failure (it has logged why; the caller drops the whole chain: all or nothing).  The FxModule
  * is released before this returns, on every path, so everything ao_frame needs later (program, uniform locations, CPASS_TEX_* per sampler) is copied
@@ -2192,6 +2231,7 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
     const char *incs[] = { g_dir, NULL };
     req.path = path;
     req.inc  = incs;
+    req.defs = fx_depth_defs();                       /* the same depth settings for every effect */
     req.w    = R.w;                                   /* BUFFER_WIDTH / BUFFER_HEIGHT: load_custom_shader() only gets here once R.ok says these are set */
     req.h    = R.h;
 
@@ -2402,13 +2442,15 @@ static int load_custom_shader(GLuint vs) {
             sig[i].size = (long long)st.st_size;
         }
     }
-    int same = g_csig_n == nf && !strcmp(g_clist, g_cfg.custom_shader_file);
+    fx_depth_defs();                                  /* refreshes g_fxd_sig */
+    int same = g_csig_n == nf && !strcmp(g_clist, g_cfg.custom_shader_file) && !strcmp(g_fxd_sig_last, g_fxd_sig);   /* a changed depth setting reloads the chain */
     for (int i = 0; same && i < nf; i++)
         same = !strcmp(sig[i].name, g_csig[i].name) && sig[i].present == g_csig[i].present && sig[i].mtime == g_csig[i].mtime && sig[i].size == g_csig[i].size;
     if (same) return g_cp_n > 0;                      /* same files as last time (a broken one is reported once, not every second) */
     memcpy(g_csig, sig, sizeof sig);
     g_csig_n = nf;
     snprintf(g_clist, sizeof g_clist, "%s", g_cfg.custom_shader_file);
+    snprintf(g_fxd_sig_last, sizeof g_fxd_sig_last, "%s", g_fxd_sig);
 
     gl_err_drain("custom shader (before)", 0);
     custom_drop();                                    /* a changed file replaces the old chain; if the new one fails there is none */
