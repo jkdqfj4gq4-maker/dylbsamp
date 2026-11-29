@@ -1550,8 +1550,8 @@ static void lut_forget(void) { memset(&g_lut, 0, sizeof g_lut); }          /* th
  * GL error) is logged and the built-in look stays: it can never take AO down. */
 #define CUSTOM_PATH_MAX    760
 #define CUSTOM_MAX_BYTES   (256 * 1024)          /* per file */
-#define CUSTOM_MAX_FILES   8
-#define CUSTOM_MAX_PASSES  16                    /* in total, over all files.  custom.frag + a 9-pass .fx = 10 slots; with 8 the loader stopped after the 7th .fx pass */
+#define CUSTOM_MAX_FILES   32
+#define CUSTOM_MAX_PASSES  64                    /* in total, over all files.  custom.frag + a 9-pass .fx = 10 slots; with 8 the loader stopped after the 7th .fx pass */
 #define CUSTOM_NAME_MAX    128
 
 enum { CPASS_TEX_BACKBUFFER = 1, CPASS_TEX_DEPTH = 2, CPASS_TEX_CUSTOM = 3 };   /* what a ReShade-FX sampler reads, resolved by load_fx_file */
@@ -2008,7 +2008,7 @@ static void lut_sync(void) {
  * thing in CPass.rt0 / CPass.bind[].custom_id / the fx_show ini key.  Render-target textures get a GL texture + FBO (format picked by probing
  * fxk_chain until an FBO on it is complete), textures with source="file.png" get the decoded PNG, the others (COLOR / DEPTH semantic, unused) get nothing:
  * the image being processed and the depth copy are bound by ao_frame itself.  Freed with the chain (custom_drop), rebuilt with it. */
-#define FXT_MAX 32
+#define FXT_MAX 128
 typedef struct {
     char name[FXM_NAME];
     int  w, h, levels, fmt_req, fmt_used, semantic, is_rt;
