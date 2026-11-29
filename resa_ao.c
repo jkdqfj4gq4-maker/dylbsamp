@@ -2639,7 +2639,7 @@ typedef struct { GLuint fbo; int w, h; const DFmt *df; } Scene;
 
 static int scene_skip(const char *why, int a, int b) {
     g_st.skipped++;
-    if (g_skip_logs < 6) { g_skip_logs++; logf_("scene: ignoring this invalidate (%s: %d, %d)\n", why, a, b); }
+    if (g_skip_logs < 6 || (g_st.skipped % 1000u) == 1u) { g_skip_logs++; logf_("scene: ignoring this invalidate (%s: %d, %d)\n", why, a, b); }
     return 0;
 }
 
@@ -2971,7 +2971,7 @@ static void ao_on_scene_invalidate(GLenum target, GLsizei n, const GLenum *att) 
     Proj pj;
     if (!proj_take(&pj)) { g_st.noproj++; return; }
     float asp = (pj.p11 / pj.p00) / ((float)sc.w / (float)sc.h);       /* sanity: projection aspect ~ this FBO's aspect */
-    if (asp < 0.7f || asp > 1.4f) { scene_skip("projection aspect does not match this FBO", (int)(pj.p11 / pj.p00 * 100.0f), sc.w * 100 / sc.h); return; }
+    if (asp < 0.4f || asp > 2.5f) { scene_skip("projection aspect does not match this FBO", (int)(pj.p11 / pj.p00 * 100.0f), sc.w * 100 / sc.h); return; }
 
     GLState st;
     state_save(&st);
