@@ -332,6 +332,8 @@ typedef struct {
     int   fx_show;         /* -1 = off; N = show effect texture #N (see the "fx tex #N" lines in the log) instead of the final image */
     int   fx_max_rt;       /* draw at most this many effect-texture passes (bisecting aid); 99 = all */
     int   open_panel;      /* 1 = open the FX slider panel, 0 = close it (resa_ao.ini: open_panel=) */
+    int   fx_button;       /* 1 = round on-screen button that opens the FX panel */
+    int   fx_button_reset; /* 1 = put the button back at its default spot */
     int   auto_fx;         /* 1 = every *.fx in Documents joins the chain (fx_off.txt lists the ones switched off); implies use_custom_shader */
 } Cfg;
 
@@ -369,6 +371,8 @@ static void cfg_defaults(Cfg *c) {
     c->fx_max_rt = 99;
     c->open_panel = 0;
     c->auto_fx = 1;
+    c->fx_button = 1;
+    c->fx_button_reset = 0;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -401,6 +405,8 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fx_max_rt"))    c->fx_max_rt = clampi_(i, 0, 99);
     else if (!strcmp(k, "open_panel"))   c->open_panel = i ? 1 : 0;
     else if (!strcmp(k, "auto_fx"))      c->auto_fx = i ? 1 : 0;
+    else if (!strcmp(k, "fx_button"))    c->fx_button = i ? 1 : 0;
+    else if (!strcmp(k, "fx_button_reset")) c->fx_button_reset = i ? 1 : 0;
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -475,10 +481,15 @@ static const char CFG_DEFAULT_TEXT[] =
     "open_panel=0\n"
     "; 1 = every .fx file in Documents is loaded by itself (alphabetical order; switch them on/off in the panel or list them in fx_off.txt)\n"
     "auto_fx=1\n"
+    "; 1 = round FX button on screen: tap it to open the panel, drag it to move it (the panel can make it invisible; the spot still works)\n"
+    "fx_button=1\n"
+    "; set to 1 once to put the button back at its default spot and make it visible again, then set it back to 0\n"
+    "fx_button_reset=0\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
 static void panel_request(int open);          /* resa_fx_panel.h (iOS) / stub (test build) */
+static void btn_request(int on, int reset);          /* resa_fx_button.h (iOS) / stub (test build) */
 static void cfg_load(int announce) {
     char path[700];
     snprintf(path, sizeof path, "%s/resa_ao.ini", g_dir);
@@ -517,6 +528,7 @@ static void cfg_load(int announce) {
     g_cfg = c;
     atomic_store(&g_view_override, -1);                 /* an edited ini wins over the gesture */
     { static int prev_open; if (c.open_panel != prev_open) { prev_open = c.open_panel; panel_request(c.open_panel); } }
+    { static int pb = -1, pr = -1; if (c.fx_button != pb || c.fx_button_reset != pr) { pb = c.fx_button; pr = c.fx_button_reset; btn_request(c.fx_button, c.fx_button_reset); } }
     if (announce)
         logf_("config: view=%d radius=%.2f intensity=%.2f power=%.2f bias=%.3f samples=%d blur=%d/%.0f max_px=%d min_px=%.1f fade=%.0f..%.0f "
               "lum_protect=%.2f compare=%d touch=%d(%d fingers) ssr=%.2f/%.1fm/%d steps\n",
@@ -3108,6 +3120,7 @@ static void note_context(void) {
 #else
 static void note_context(void) { }
 static void panel_request(int open) { (void)open; }
+static void btn_request(int on, int reset) { (void)on; (void)reset; }
 #endif
 
 /* ------------------------------------------------------------------ the GL hooks */
