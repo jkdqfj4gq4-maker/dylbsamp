@@ -72,7 +72,7 @@ static int fxu_count_items(const char *items) {          /* "A\0B\0C\0\0" -> 3 *
     while (n < 64 && p < items + 512 && *p) { n++; p += strlen(p) + 1; }
     return n;
 }
-static const char *fxu_item(const FxuEntry *e, int idx) {
+__attribute__((unused)) static const char *fxu_item(const FxuEntry *e, int idx) {
     const char *p = e->items;
     for (int i = 0; i < e->nitems && p < e->items + 512 && *p; i++, p += strlen(p) + 1)
         if (i == idx) return p;
@@ -211,7 +211,7 @@ static void fxu_ini_save_locked(int mi) {                /* caller holds g_fu_mx
     rename(tmp, path);
 }
 
-static void fxu_save(int mi) {                           /* for the UI thread */
+__attribute__((unused)) static void fxu_save(int mi) {                           /* for the UI thread */
     pthread_mutex_lock(&g_fu_mx);
     fxu_ini_save_locked(mi);
     pthread_mutex_unlock(&g_fu_mx);
