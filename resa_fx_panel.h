@@ -15,6 +15,7 @@ typedef struct { double w, h; } FSize;             /* CGSize */
 
 #define PANEL_TAG_CLOSE 100000L
 #define PANEL_TAG_RESET 100001L
+#define PANEL_TAG_FX    200000L      /* + index into g_fxa_all: the on / off switch of one effect file */
 
 static id       g_panel;                            /* the container view, nil = closed */
 static id       g_panel_target;                     /* instance of our ObjC target class (kept alive by this static) */
@@ -76,10 +77,25 @@ static id panel_window(void) {
 
 static void panel_build(void);
 
+/* after an effect was switched on / off the chain reloads within ~1 s: rebuild the panel then, so its sliders belong to the new chain */
+static void panel_refresh_run(void *ctx) { (void)ctx; if (g_panel) panel_build(); }
+static void panel_refresh_later(void) { dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2200000000ll), dispatch_get_main_queue(), NULL, panel_refresh_run); }
+
 /* ---- the ObjC target: UISlider / UISwitch / UIButton call these ---- */
 static void h_changed(id self, SEL cmd, id sender) {         /* value changed (live) */
     (void)self; (void)cmd;
     const long tag = MSG(long, id, SEL)(sender, pn("tag"));
+    if (tag >= PANEL_TAG_FX) {
+        const int fi = (int)(tag - PANEL_TAG_FX);
+        const BOOL on = MSG(BOOL, id, SEL)(sender, pn("isOn"));
+        char nm[CUSTOM_NAME_MAX];
+        nm[0] = 0;
+        pthread_mutex_lock(&g_fu_mx);
+        if (fi >= 0 && fi < g_fxa_n) snprintf(nm, sizeof nm, "%s", g_fxa_all[fi]);
+        pthread_mutex_unlock(&g_fu_mx);
+        if (nm[0]) { fxa_set_enabled(nm, on != 0); panel_refresh_later(); }
+        return;
+    }
     if (tag >= PANEL_TAG_CLOSE) return;
     const int e = (int)(tag / 8), c = (int)(tag % 8);
     int stale = 0;
@@ -162,6 +178,20 @@ static void panel_build(void) {
     g_panel_gen = atomic_load(&g_fu_gen);
     double y = 6.0;
     int shown = 0;
+    if (g_fxa_n > 0) {                                                       /* one switch per .fx file found in Documents */
+        padd(sv, plabel((FRect){ 12, y, pw - 24, 22 }, "Effects (alphabetical = run order)", 14.0, 0.7));
+        y += 28;
+        for (int i = 0; i < g_fxa_n; i++) {
+            padd(sv, plabel((FRect){ 12, y + 5, pw - 90, 22 }, g_fxa_all[i], 13.0, 1.0));
+            id sw = MSG(id, id, SEL, FRect)(MSG(id, id, SEL)(pc("UISwitch"), pn("alloc")), pn("initWithFrame:"), (FRect){ pw - 63, y, 51, 31 });
+            MSG(void, id, SEL, BOOL)(sw, pn("setOn:"), g_fxa_on[i] != 0);
+            ptag(sw, PANEL_TAG_FX + i);
+            ptarget(sw, "changed:", 4096UL);
+            padd(sv, sw);
+            y += 38;
+        }
+        y += 8;
+    }
     for (int m = 0; m < g_fum_n; m++) {
         int head = 0;
         for (int e = g_fum[m].first; e < g_fum[m].first + g_fum[m].n; e++) {
