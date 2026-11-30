@@ -688,12 +688,16 @@ static int proj_take(Proj *out) {
  * camera.  Per AO frame the most often uploaded ones are logged (view-scan / view-cand lines).  Turn the camera and watch which candidate's
  * row2 / col2 vector follows it: that one is the view matrix.  Model matrices of single objects show up too (cnt=1), the camera comes with a high cnt. */
 #define NVIEW 8
-#define VIEW_LOG_CAP 160
+#define VIEW_LOG_CAP 24   /* the raw probe lines: 24 are enough now that view-pick has its own budget */
 typedef struct { float a[16]; unsigned cnt; int flip; } VCand;
 static VCand g_vc[NVIEW];
 static int g_vc_n;
 static unsigned g_vc_total, g_vc_rigid, g_vc_lines;
 static atomic_flag g_vc_lock = ATOMIC_FLAG_INIT;
+/* the picked camera: world->view matrix exactly as the engine uploaded it (column-major, a[col*4+row]); identity until one is found.  Written and read on the render thread only. */
+static float g_view_cur[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+static int   g_view_valid;
+static unsigned g_view_cnt, g_pick_lines;
 
 static int vc_rigid(const float *a) {                  /* a[col*4+row] */
     if (fabsf(a[3]) > 1e-4f || fabsf(a[7]) > 1e-4f || fabsf(a[11]) > 1e-4f || fabsf(a[15] - 1.0f) > 1e-4f) return 0;
@@ -750,6 +754,14 @@ static void view_flush(void) {
     unsigned total, rigid;
     while (atomic_flag_test_and_set_explicit(&g_vc_lock, memory_order_acquire)) { }
     distinct = g_vc_n; total = g_vc_total; rigid = g_vc_rigid;
+    {   /* the camera: uploaded to several programs per frame (cnt >= 2) and not an upright object (those have m[10] = 1: z axis straight up) */
+        int bi = -1;
+        for (int i = 0; i < g_vc_n; i++) {
+            if (g_vc[i].cnt < 2 || fabsf(g_vc[i].a[10]) > 0.97f) continue;
+            if (bi < 0 || g_vc[i].cnt > g_vc[bi].cnt) bi = i;
+        }
+        if (bi >= 0) { memcpy(g_view_cur, g_vc[bi].a, sizeof g_view_cur); g_view_valid = 1; g_view_cnt = g_vc[bi].cnt; }
+    }
     for (; nt < 3 && nt < g_vc_n; nt++) {
         int best = -1;
         for (int i = 0; i < g_vc_n; i++) if (g_vc[i].cnt && (best < 0 || g_vc[i].cnt > g_vc[best].cnt)) best = i;
@@ -762,6 +774,14 @@ static void view_flush(void) {
 
     static unsigned frame;
     frame++;
+    if (g_pick_lines < 120 && frame % 30 == 0) {
+        if (g_view_valid) {
+            const float *a = g_view_cur;
+            logf_("view-pick f=%u t=%.1fs cnt=%u fwd=(%.3f %.3f %.3f) yaw=%.1f pitch=%.1f pos-ish t=(%.1f %.1f %.1f)\n", frame, since_s(), g_view_cnt,
+                  a[2], a[6], a[10], atan2f(a[6], a[2]) * 57.29578f, asinf(fmaxf(-1.0f, fminf(1.0f, a[10]))) * 57.29578f, a[12], a[13], a[14]);
+        } else logf_("view-pick f=%u: no camera candidate yet (needs a rigid matrix uploaded 2+ times per frame that is not upright)\n", frame);
+        g_pick_lines++;
+    }
     if (g_vc_lines >= VIEW_LOG_CAP || !(frame <= 4 || frame % 40 == 0)) return;
     logf_("view-scan f=%u t=%.1fs: %u matrices seen, %u rigid (rotation + translation only), %d distinct\n", frame, since_s(), total, rigid, distinct);
     g_vc_lines++;
@@ -1649,7 +1669,7 @@ enum { CPASS_TEX_BACKBUFFER = 1, CPASS_TEX_DEPTH = 2, CPASS_TEX_CUSTOM = 3 };   
 
 typedef struct {
     GLuint prog;
-    GLint  uScene, uInput, uDepth, uProj, uSize, uTime, uLut;   /* -1 = this pass does not use it */
+    GLint  uScene, uInput, uDepth, uProj, uSize, uTime, uLut, uView;   /* -1 = this pass does not use it */
     int    rt0;                                             /* index into g_fxt of the effect texture this pass renders into; -1 = it writes the image being processed (every .frag pass) */
     int    vp_w, vp_h, clear, gen_mips;                     /* ReShade-FX pass state, only used when rt0 >= 0 (0 = size of the target) */
     int    blend, src_c, dst_c, op_c, src_a, dst_a, op_a, wmask;
@@ -1675,7 +1695,10 @@ static const char CUSTOM_HDR[] =
     "uniform sampler2D uScene;\n"
     "uniform sampler2D uInput;\n"
     "uniform float uTime;\n"
-    "uniform sampler2D uLut;\n"                                  /* Documents/<custom_lut>; a neutral LUT while there is no such file */
+    "uniform sampler2D uLut;\n"
+    "uniform mat4 uView;\n"        /* camera (world -> view), as uploaded by the engine; identity until the detector found it */
+    "vec3 resaViewRay(vec2 fc){ return normalize(vec3((fc * uSize.zw * 2.0 - 1.0) * uProj.xy, 1.0)); }\n"   /* view-space direction of a pixel (z forward, y up) */
+    "vec3 resaWorldRay(vec2 fc){ return normalize(resaViewRay(fc) * mat3(uView)); }\n"                      /* the same direction in WORLD space (z up): a sky that stays put when you turn */                                  /* Documents/<custom_lut>; a neutral LUT while there is no such file */
     /* Shadertoy names.  #defines cost nothing: a name nobody writes is never expanded, so plain shaders are not affected. */
     "#define iChannel0 uScene\n"
     "#define iChannel1 uInput\n"
@@ -1934,6 +1957,7 @@ static int custom_build_pass(GLuint vs, const char *src, const char *label, CPas
     out->uSize  = gl.GetUniformLocation(pr, "uSize");
     out->uTime  = gl.GetUniformLocation(pr, "uTime");
     out->uLut   = gl.GetUniformLocation(pr, "uLut");
+    out->uView  = gl.GetUniformLocation(pr, "uView");
     snprintf(out->label, sizeof out->label, "%s", label);
     return 0;
 }
@@ -2413,6 +2437,7 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
         cp->uSize  = gl.GetUniformLocation(pr, "uSize");
         cp->uTime  = gl.GetUniformLocation(pr, "uTime");
         cp->uLut   = gl.GetUniformLocation(pr, "uLut");
+        cp->uView  = -1;                              /* an .fx pass has its own shader: the memset 0 would be a REAL location */
         snprintf(cp->label, sizeof cp->label, "%s", label);
         g_cp_n++;                                     /* from here the chain owns the program: custom_drop() deletes it if anything below fails */
         loaded++;
@@ -2957,6 +2982,7 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
             gl.Uniform4f(cp->uSize, (float)w, (float)h, 1.0f / (float)w, 1.0f / (float)h);
             gl.Uniform1f(cp->uTime, t_now);
             gl.Uniform1i(cp->uLut, LUT_UNIT);
+            if (cp->uView >= 0) gl.UniformMatrix4fv(cp->uView, 1, 0, g_view_cur);
             if (cp->uDepth >= 0) bind_tex(0, R.tex_depth);   /* depth only when declared */
             bind_tex(1, R.tex_ao[0]);
             bind_tex(2, prev);
