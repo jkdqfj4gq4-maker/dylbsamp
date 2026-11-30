@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.5-fxui"
+#define AO_VERSION "v1.5-fxui-hbao"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -462,6 +462,9 @@ static const char CFG_DEFAULT_TEXT[] =
     "power=1.5\n"
     "; depth tolerance against self-shadowing on flat ground (metres).  Raise it if roads/walls look dirty or noisy.\n"
     "bias=0.03\n"
+    "; ao_mode: 1 = horizon AO (new, constant world-space radius), 0 = the old SSAO.  ao_thickness (metres, 0.05..10): smaller = fewer halos beside thin objects\n"
+    "ao_mode=1\n"
+    "ao_thickness=0.5\n"
     "; quality: samples per pixel (4..32).  16 is fine, 24-32 is smoother.  blur_radius = taps each side of the 2 blur passes.\n"
     "samples=16\n"
     "blur_radius=4\n"
@@ -566,6 +569,8 @@ static void cfg_load(int announce) {
               c.ssr_intensity, c.ssr_max_dist, c.ssr_steps);
     if (announce)
         logf_("config: custom shader %s  file(s)='%s'  lut='%s'\n", c.use_custom_shader ? "ON" : "off", c.custom_shader_file, c.custom_lut);
+    if (announce)
+        logf_("config: ao_mode=%d (1 = horizon AO, 0 = old SSAO)  ao_thickness=%.2f\n", c.ao_mode, c.ao_thick);
 }
 static void cfg_poll(void) {
     uint64_t t = now_us();
