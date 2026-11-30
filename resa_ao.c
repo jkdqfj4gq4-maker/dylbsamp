@@ -682,6 +682,97 @@ static int proj_take(Proj *out) {
     return ok;
 }
 
+
+/* ------------------------------------------------------------------ camera (view) matrix detector: LOG ONLY, nothing on screen changes
+ * Every uploaded 4x4 that is a pure rigid transform (rotation + translation, bottom row 0 0 0 1, in either memory layout) is a candidate for the
+ * camera.  Per AO frame the most often uploaded ones are logged (view-scan / view-cand lines).  Turn the camera and watch which candidate's
+ * row2 / col2 vector follows it: that one is the view matrix.  Model matrices of single objects show up too (cnt=1), the camera comes with a high cnt. */
+#define NVIEW 8
+#define VIEW_LOG_CAP 160
+typedef struct { float a[16]; unsigned cnt; int flip; } VCand;
+static VCand g_vc[NVIEW];
+static int g_vc_n;
+static unsigned g_vc_total, g_vc_rigid, g_vc_lines;
+static atomic_flag g_vc_lock = ATOMIC_FLAG_INIT;
+
+static int vc_rigid(const float *a) {                  /* a[col*4+row] */
+    if (fabsf(a[3]) > 1e-4f || fabsf(a[7]) > 1e-4f || fabsf(a[11]) > 1e-4f || fabsf(a[15] - 1.0f) > 1e-4f) return 0;
+    for (int c = 0; c < 3; c++) {
+        float l = a[c * 4] * a[c * 4] + a[c * 4 + 1] * a[c * 4 + 1] + a[c * 4 + 2] * a[c * 4 + 2];
+        if (fabsf(l - 1.0f) > 2e-3f) return 0;
+    }
+    for (int c = 0; c < 3; c++) {
+        int d = (c + 1) % 3;
+        float dp = a[c * 4] * a[d * 4] + a[c * 4 + 1] * a[d * 4 + 1] + a[c * 4 + 2] * a[d * 4 + 2];
+        if (fabsf(dp) > 2e-3f) return 0;
+    }
+    return 1;
+}
+
+static void view_check(GLboolean tr, const float *m) {
+    float a[16], t[16];
+    if (tr) { for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) a[c * 4 + r] = m[r * 4 + c]; }
+    else memcpy(a, m, sizeof a);
+    for (int i = 0; i < 16; i++) if (!isfinite(a[i])) return;
+    int ok = 1, flip = 0;
+    if (!vc_rigid(a)) {
+        for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) t[c * 4 + r] = a[r * 4 + c];
+        if (vc_rigid(t)) { memcpy(a, t, sizeof a); flip = 1; } else ok = 0;
+    }
+    if (ok && fabsf(a[0] - 1.0f) < 1e-4f && fabsf(a[5] - 1.0f) < 1e-4f && fabsf(a[10] - 1.0f) < 1e-4f &&
+        fabsf(a[12]) + fabsf(a[13]) + fabsf(a[14]) < 1e-4f) ok = 0;                          /* identity says nothing */
+    while (atomic_flag_test_and_set_explicit(&g_vc_lock, memory_order_acquire)) { }
+    g_vc_total++;
+    if (ok) {
+        g_vc_rigid++;
+        int found = -1;
+        for (int i = 0; i < g_vc_n && found < 0; i++) {
+            int same = 1;
+            for (int k = 0; k < 16; k++) if (fabsf(g_vc[i].a[k] - a[k]) > 1e-6f) { same = 0; break; }
+            if (same) found = i;
+        }
+        if (found >= 0) g_vc[found].cnt++;
+        else {
+            int slot = g_vc_n < NVIEW ? g_vc_n++ : 0;
+            if (g_vc_n == NVIEW && slot == 0) for (int i = 1; i < NVIEW; i++) if (g_vc[i].cnt < g_vc[slot].cnt) slot = i;
+            memcpy(g_vc[slot].a, a, sizeof a);
+            g_vc[slot].cnt = 1;
+            g_vc[slot].flip = flip;
+        }
+    }
+    atomic_flag_clear_explicit(&g_vc_lock, memory_order_release);
+}
+
+/* once per AO frame (render thread): log the three most uploaded candidates of this frame, the first 4 frames and then every 40th */
+static void view_flush(void) {
+    VCand top[3];
+    int nt = 0, distinct;
+    unsigned total, rigid;
+    while (atomic_flag_test_and_set_explicit(&g_vc_lock, memory_order_acquire)) { }
+    distinct = g_vc_n; total = g_vc_total; rigid = g_vc_rigid;
+    for (; nt < 3 && nt < g_vc_n; nt++) {
+        int best = -1;
+        for (int i = 0; i < g_vc_n; i++) if (g_vc[i].cnt && (best < 0 || g_vc[i].cnt > g_vc[best].cnt)) best = i;
+        if (best < 0) break;
+        top[nt] = g_vc[best];
+        g_vc[best].cnt = 0;
+    }
+    g_vc_n = 0; g_vc_total = 0; g_vc_rigid = 0;
+    atomic_flag_clear_explicit(&g_vc_lock, memory_order_release);
+
+    static unsigned frame;
+    frame++;
+    if (g_vc_lines >= VIEW_LOG_CAP || !(frame <= 4 || frame % 40 == 0)) return;
+    logf_("view-scan f=%u t=%.1fs: %u matrices seen, %u rigid (rotation + translation only), %d distinct\n", frame, since_s(), total, rigid, distinct);
+    g_vc_lines++;
+    for (int i = 0; i < nt; i++) {
+        const float *a = top[i].a;
+        logf_("view-cand #%d cnt=%u layout=%s row2=(%.3f %.3f %.3f) col2=(%.3f %.3f %.3f) t=(%.2f %.2f %.2f)\n", i, top[i].cnt, top[i].flip ? "T" : "G",
+              a[2], a[6], a[10], a[8], a[9], a[10], a[12], a[13], a[14]);
+        g_vc_lines++;
+    }
+}
+
 /* ------------------------------------------------------------------ shaders (GLSL ES 3.00) */
 #define GLSL_HDR "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
 
@@ -2970,6 +3061,7 @@ static void ao_on_scene_invalidate(GLenum target, GLsizei n, const GLenum *att) 
     if (!scene_probe(&sc)) return;
     Proj pj;
     if (!proj_take(&pj)) { g_st.noproj++; return; }
+    view_flush();                                         /* log-only camera matrix detector */
     float asp = (pj.p11 / pj.p00) / ((float)sc.w / (float)sc.h);       /* sanity: projection aspect ~ this FBO's aspect */
     if (asp < 0.4f || asp > 2.5f) { scene_skip("projection aspect does not match this FBO", (int)(pj.p11 / pj.p00 * 100.0f), sc.w * 100 / sc.h); return; }
 
@@ -3184,7 +3276,7 @@ static void hk_glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose,
     atomic_fetch_add_explicit(&g_calls_matrix, 1, memory_order_relaxed);
     if (v && count > 0 && !g_dead) {
         int n = count < 4 ? count : 4;                    /* bone palettes (count 30+) never hold the projection */
-        for (int i = 0; i < n; i++) proj_check(transpose, v + 16 * i);
+        for (int i = 0; i < n; i++) { proj_check(transpose, v + 16 * i); view_check(transpose, v + 16 * i); }
     }
     fn_UniformMatrix4fv o = (fn_UniformMatrix4fv)orig_of(F_glUniformMatrix4fv);
     if (o) o(loc, count, transpose, v);
