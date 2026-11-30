@@ -319,6 +319,8 @@ typedef struct {
     float blur_sharp;      /* bigger = blur respects depth edges more */
     float fade_start, fade_end;   /* distance fade (metres) */
     float lum_protect;     /* 0..1: protect bright pixels (sun-lit walls, coronas) from darkening */
+    int   ao_mode;         /* 1 = horizon AO (GTAO style), 0 = the old SSAO */
+    float ao_thick;        /* horizon AO: assumed occluder thickness in metres */
     int   compare;         /* 1 = left half of the screen without AO, right half with AO */
     float ssr_intensity;   /* screen-space reflections: strength of the added reflection, 0 = SSR off (0..2) */
     float ssr_max_dist;    /* SSR: how far (metres) a reflection ray may travel */
@@ -362,6 +364,8 @@ static void cfg_defaults(Cfg *c) {
     c->fade_start = 80.0f;
     c->fade_end = 250.0f;
     c->lum_protect = 0.35f;
+    c->ao_mode = 1;
+    c->ao_thick = 1.0f;
     c->compare = 0;
     c->ssr_intensity = 0.5f;
     c->ssr_max_dist = 15.0f;
@@ -404,6 +408,8 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fade_start"))   c->fade_start = clampf_(f, 1.0f, 5000.0f);
     else if (!strcmp(k, "fade_end"))     c->fade_end = clampf_(f, 2.0f, 6000.0f);
     else if (!strcmp(k, "lum_protect"))  c->lum_protect = clampf_(f, 0.0f, 1.0f);
+    else if (!strcmp(k, "ao_mode"))      c->ao_mode = i ? 1 : 0;
+    else if (!strcmp(k, "ao_thickness")) c->ao_thick = clampf_(f, 0.05f, 10.0f);
     else if (!strcmp(k, "compare"))      c->compare = i ? 1 : 0;
     else if (!strcmp(k, "touch_toggle")) c->touch_toggle = i ? 1 : 0;
     else if (!strcmp(k, "fingers"))      c->fingers = clampi_(i, 2, 10);
@@ -844,6 +850,63 @@ static const char FS_AO_SRC[] =
     "  float cl = length(cr);\n"
     "  vec3 N = cl > 1e-12 ? cr / cl : vec3(0.0, 0.0, -1.0);\n"
     "  if (dot(N, P) > 0.0) N = -N;\n"                       /* face the camera, whatever the handedness */
+    "  if (uAo2.w >= 0.0) {\n"
+    "    vec3 V = -normalize(P);\n"
+    "    float rPxH = uAo.x * uAo.w / P.z;\n"
+    "    float rCH  = min(rPxH, uAo2.x);\n"
+    "    float Rh   = rCH * P.z / uAo.w;\n"
+    "    float fRange = 0.615 * Rh;\n"
+    "    float fMul = -1.0 / fRange;\n"
+    "    float fAdd = (Rh - fRange) / fRange + 1.0;\n"
+    "    float hn1 = ign(gl_FragCoord.xy);\n"
+    "    float hn2 = ign(gl_FragCoord.xy + vec2(47.0, 17.0));\n"
+    "    int ns = max(uSamples / 4, 3);\n"
+    "    float decay = 1.0 - exp(-(Rh / float(ns)) / max(uAo2.w, 0.02));\n"
+    "    float vis = 0.0;\n"
+    "    for (int dI = 0; dI < 4; dI++) {\n"
+    "      float phi = (float(dI) + hn1) * 0.7853982;\n"
+    "      vec2 dir2 = vec2(cos(phi), sin(phi));\n"
+    "      vec3 dv = vec3(dir2, 0.0);\n"
+    "      vec3 od = dv - dot(dv, V) * V;\n"
+    "      vec3 ax = normalize(cross(od, V));\n"
+    "      vec3 pn = N - ax * dot(N, ax);\n"
+    "      float pl = length(pn);\n"
+    "      float cn = clamp(dot(pn, V) / max(pl, 1e-5), 0.0, 1.0);\n"
+    "      float nA = (dot(od, pn) >= 0.0 ? 1.0 : -1.0) * acos(cn);\n"
+    "      float lowP = cos(nA + 1.5707963);\n"
+    "      float lowM = cos(nA - 1.5707963);\n"
+    "      float hP = lowP;\n"
+    "      float hM = lowM;\n"
+    "      for (int i = 0; i < ns; i++) {\n"
+    "        float s = (float(i) + hn2) / float(ns);\n"
+    "        float offs = 1.0 + s * s * (rCH - 1.0);\n"
+    "        ivec2 o = ivec2(round(dir2 * offs));\n"
+    "        vec3 vp = posAt(ip + o) - P;\n"
+    "        vec3 vm = posAt(ip - o) - P;\n"
+    "        float lp = max(length(vp), 1e-4);\n"
+    "        float lm = max(length(vm), 1e-4);\n"
+    "        float sp = dot(vp, V) / lp - uAo.z;\n"
+    "        float sm = dot(vm, V) / lm - uAo.z;\n"
+    "        sp = mix(lowP, sp, clamp(lp * fMul + fAdd, 0.0, 1.0));\n"
+    "        sm = mix(lowM, sm, clamp(lm * fMul + fAdd, 0.0, 1.0));\n"
+    "        hP = sp > hP ? sp : mix(hP, lowP, decay);\n"
+    "        hM = sm > hM ? sm : mix(hM, lowM, decay);\n"
+    "      }\n"
+    "      float h1a = acos(clamp(hP, -1.0, 1.0));\n"
+    "      float h0a = -acos(clamp(hM, -1.0, 1.0));\n"
+    "      h0a = nA + clamp(h0a - nA, -1.5707963, 1.5707963);\n"
+    "      h1a = nA + clamp(h1a - nA, -1.5707963, 1.5707963);\n"
+    "      float sN = sin(nA);\n"
+    "      float ia0 = (cn + 2.0 * h0a * sN - cos(2.0 * h0a - nA)) * 0.25;\n"
+    "      float ia1 = (cn + 2.0 * h1a * sN - cos(2.0 * h1a - nA)) * 0.25;\n"
+    "      vis += pl * (ia0 + ia1);\n"
+    "    }\n"
+    "    vis = clamp(vis * 0.25, 0.0, 1.0);\n"
+    "    float aoH = clamp(1.0 - (1.0 - vis) * uAo.y, 0.0, 1.0);\n"
+    "    aoH = mix(1.0, aoH, smoothstep(uAo2.y * 0.5, uAo2.y, rPxH));\n"
+    "    oColor = vec4(aoH, N * 0.5 + 0.5);\n"
+    "    return;\n"
+    "  }\n"
     "  float rPx  = uAo.x * uAo.w / P.z;\n"
     "  float rC   = min(rPx, uAo2.x);\n"
     "  float Reff = rC * P.z / uAo.w;\n"
@@ -2903,7 +2966,7 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
     gl.UseProgram(R.ao.prog);
     set_common(&R.ao, pj, w, h);
     gl.Uniform4f(R.ao.uAo, c.radius, c.intensity, c.bias, 0.5f * (float)h * pj->p11);   /* focal length in pixels */
-    gl.Uniform4f(R.ao.uAo2, (float)c.max_px, c.min_px, AO_NORM_K, 0.0f);
+    gl.Uniform4f(R.ao.uAo2, (float)c.max_px, c.min_px, AO_NORM_K, c.ao_mode ? c.ao_thick : -1.0f);   /* w: < 0 = old SSAO, else horizon-AO thickness */
     gl.Uniform1i(R.ao.uSamples, c.samples);
     bind_tex(0, R.tex_depth);
     draw_into(R.fbo_ao[0], w, h);
