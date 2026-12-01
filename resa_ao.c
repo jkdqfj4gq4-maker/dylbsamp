@@ -2808,6 +2808,12 @@ static int res_build_programs(Res *r) {
     const GLubyte *ver = gl.GetString(GLC_VERSION), *rnd = gl.GetString(GLC_RENDERER);
     logf_("res: AO programs built OK, SSR program %s.  GL_VERSION=\"%s\"  GL_RENDERER=\"%s\"\n",
           ssr_ok ? "OK" : "FAILED (reflections off, AO unaffected)", ver ? (const char *)ver : "?", rnd ? (const char *)rnd : "?");
+    {   /* can this GPU keep compiled shaders as binaries? (0 = no, the only way to skip compiling after a restart is then gone) */
+        GLint nbf = -1;
+        gl.GetIntegerv(0x87FE /* GL_NUM_PROGRAM_BINARY_FORMATS */, &nbf);
+        gl.GetError();
+        logf_("res: program binary formats supported by this GPU: %d\n", (int)nbf);
+    }
     return 1;
 }
 
