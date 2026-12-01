@@ -1183,14 +1183,24 @@ static int gl_err_drain(const char *where, int logit) {
     return n;
 }
 
+/* timing probes: where does the time of an effect go? (fx->GLSL parse | driver compile | driver link | Metal pipeline creation) */
+static uint64_t g_tm_compile_us, g_tm_link_us, g_tm_parse_us;
+static unsigned g_tm_ncompile, g_tm_nlink;
+static atomic_ullong g_mtl_us;                       /* time spent inside the Metal pipeline-state creation calls (probe, see metal_probe_install) */
+static atomic_uint   g_mtl_n;
+static void metal_probe_install(void);
+
 static GLuint compile_shader(GLenum type, const char *src, const char *name) {
+    const uint64_t t_c0 = now_us();
     GLuint s = gl.CreateShader(type);
     if (!s) { logf_("shader %s: glCreateShader failed\n", name); return 0; }
     const GLchar *srcs[1] = { src };
     gl.ShaderSource(s, 1, srcs, NULL);
     gl.CompileShader(s);
     GLint ok = 0;
-    gl.GetShaderiv(s, GLC_COMPILE_STATUS, &ok);
+    gl.GetShaderiv(s, GLC_COMPILE_STATUS, &ok);       /* the query makes the driver finish compiling, so the time below is real */
+    g_tm_compile_us += now_us() - t_c0;
+    g_tm_ncompile++;
     if (!ok) {
         char log[1024] = {0};
         GLsizei n = 0;
@@ -2434,7 +2444,14 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
     FxModule mod = {0};
     char err[1024] = {0};
     logf_("ReShade FX: Compiling %s...\n", sg->name);
-    if (!fxb_compile(&req, &mod, err, sizeof err)) {
+    metal_probe_install();                            /* no-op once installed; needs the GL context to exist, which it does here */
+    const uint64_t t_fx0 = now_us(), tm_c0 = g_tm_compile_us, tm_l0 = g_tm_link_us;
+    const unsigned mt_n0 = atomic_load(&g_mtl_n);
+    const unsigned long long mt_u0 = atomic_load(&g_mtl_us);
+    const int fxb_ok = fxb_compile(&req, &mod, err, sizeof err);
+    const uint64_t t_parse = now_us() - t_fx0;
+    g_tm_parse_us += t_parse;
+    if (!fxb_ok) {
         logf_("ReShade FX: '%s' FAILED to compile:\n%s\n", sg->name, err);
         fxm_free(&mod);                               /* the bridge leaves *out zeroed on failure; this keeps it so whatever a bridge does */
         return 0;
@@ -2485,11 +2502,14 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
         }
         gl.AttachShader(pr, fv);
         gl.AttachShader(pr, ff);
+        const uint64_t t_l0 = now_us();
         gl.LinkProgram(pr);
         gl.DeleteShader(fv);                                                  /* stay alive inside the program, freed with it */
         gl.DeleteShader(ff);
         GLint lk = 0;
         gl.GetProgramiv(pr, GLC_LINK_STATUS, &lk);
+        g_tm_link_us += now_us() - t_l0;
+        g_tm_nlink++;
         if (!lk) {
             char lg[1024] = {0};
             GLsizei ln = 0;
@@ -2603,6 +2623,10 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
     }
 
     logf_("custom shader: %s pass count: %d compiled, %d loaded, chain %d/%d slots\n", sg->name, mod.npass, loaded, g_cp_n, CUSTOM_MAX_PASSES);
+    logf_("timing: %s total %.1f ms = fx->GLSL parse %.1f ms + driver compile %.1f ms + driver link %.1f ms (rest: textures/uniforms); Metal pipeline calls during this: %u, %.1f ms (all so far: %u, %.1f ms)\n",
+          sg->name, (double)(now_us() - t_fx0) / 1000.0, (double)t_parse / 1000.0, (double)(g_tm_compile_us - tm_c0) / 1000.0,
+          (double)(g_tm_link_us - tm_l0) / 1000.0, atomic_load(&g_mtl_n) - mt_n0, (double)(atomic_load(&g_mtl_us) - mt_u0) / 1000.0,
+          atomic_load(&g_mtl_n), (double)atomic_load(&g_mtl_us) / 1000.0);
     if (ok) {                                                                 /* logged once per file: what got a default and what stays at the GL's 0 */
         int n_init = 0;
         for (int u = 0; u < mod.nuni; u++) if (fx_uniform_settable(&mod.uni[u])) n_init++;
@@ -3387,6 +3411,41 @@ static void hk_sendEvent(id self, SEL cmd, id ev) {
 }
 
 /* safe to call repeatedly: installs whatever is still missing (UIKit/EAGL classes might not exist yet at load time) */
+/* ---- Metal probe (LOG ONLY, attaches nothing): does Apple's GLES layer create its pipelines through the public MTLDevice methods, and how long do they take?
+ * We hook the concrete device class of MTLCreateSystemDefaultDevice().  If g_mtl_n stays 0 while shaders compile, the hook point is not used
+ * and an MTLBinaryArchive attach cannot work this way. */
+static IMP orig_mtl_rps, orig_mtl_rps_opt;
+static id hk_mtl_rps(id self, SEL cmd, id desc, id *err) {
+    const uint64_t t0 = now_us();
+    id r = ((id (*)(id, SEL, id, id *))orig_mtl_rps)(self, cmd, desc, err);
+    atomic_fetch_add(&g_mtl_us, now_us() - t0);
+    atomic_fetch_add(&g_mtl_n, 1u);
+    return r;
+}
+static id hk_mtl_rps_opt(id self, SEL cmd, id desc, unsigned long opts, id *refl, id *err) {
+    const uint64_t t0 = now_us();
+    id r = ((id (*)(id, SEL, id, unsigned long, id *, id *))orig_mtl_rps_opt)(self, cmd, desc, opts, refl, err);
+    atomic_fetch_add(&g_mtl_us, now_us() - t0);
+    atomic_fetch_add(&g_mtl_n, 1u);
+    return r;
+}
+static void metal_probe_install(void) {
+    static int done;
+    if (done) return;
+    done = 1;                                          /* one attempt: the result is logged either way */
+    id (*mk)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    id dev = mk ? mk() : nil;
+    Class dc = dev ? object_getClass(dev) : NULL;
+    if (!dc) { logf_("metal probe: no MTLDevice (MTLCreateSystemDefaultDevice %s)\n", mk ? "returned nil" : "not found"); return; }
+    SEL s1 = sel_registerName("newRenderPipelineStateWithDescriptor:error:");
+    SEL s2 = sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:");
+    Method m1 = class_getInstanceMethod(dc, s1), m2 = class_getInstanceMethod(dc, s2);
+    if (m1) { orig_mtl_rps = method_getImplementation(m1); method_setImplementation(m1, (IMP)hk_mtl_rps); }
+    if (m2) { orig_mtl_rps_opt = method_getImplementation(m2); method_setImplementation(m2, (IMP)hk_mtl_rps_opt); }
+    logf_("metal probe: device class %s, newRenderPipelineState...:error: %s, ...:options:reflection:error: %s (log only, nothing attached)\n",
+          class_getName(dc), m1 ? "hooked" : "not found", m2 ? "hooked" : "not found");
+}
+
 static void install_objc(void) {
     g_objc_tries++;
     if (!S_currentContext) {
@@ -3424,6 +3483,7 @@ static void note_context(void) {
 }
 #else
 static void note_context(void) { }
+static void metal_probe_install(void) { }
 static void panel_request(int open) { (void)open; }
 static void btn_request(int on, int reset) { (void)on; (void)reset; }
 #endif
