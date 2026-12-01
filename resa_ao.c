@@ -2910,6 +2910,16 @@ static int res_ensure(void *ctx, int w, int h, const DFmt *df) {
         }
     }
     if (!R.ok || R.w != w || R.h != h || R.df != df) {
+        {   /* why does everything get rebuilt?  old -> new size / depth format, how long since the last change, and how many so far */
+            static uint64_t t_last; static unsigned n_chg;
+            const uint64_t tn = now_us();
+            if (R.ok) {
+                n_chg++;
+                logf_("res: RESIZE #%u  %dx%d (%s) -> %dx%d (%s)  scale x%.3f  %.1f s since the last build\n", n_chg, R.w, R.h, R.df ? R.df->name : "?", w, h,
+                      df ? df->name : "?", R.w > 0 ? (double)w / (double)R.w : 0.0, t_last ? (double)(tn - t_last) / 1e6 : 0.0);
+            }
+            t_last = tn;
+        }
         res_free_sized(&R);
         if (!res_build_sized(&R, w, h, df)) { res_free_all(&R); ao_die("could not build the AO framebuffers/textures"); return 0; }
         g_since_build = 0;
