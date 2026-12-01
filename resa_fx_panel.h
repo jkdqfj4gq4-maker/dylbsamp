@@ -101,7 +101,7 @@ static void h_changed(id self, SEL cmd, id sender) {         /* value changed (l
         pthread_mutex_lock(&g_fu_mx);
         if (fi >= 0 && fi < g_fxa_n) snprintf(nm, sizeof nm, "%s", g_fxa_all[fi]);
         pthread_mutex_unlock(&g_fu_mx);
-        if (nm[0]) { fxa_set_enabled(nm, on != 0); panel_refresh_later(); }
+        if (nm[0]) { fxa_set_enabled(nm, on != 0); g_custom_next_us = 0; panel_refresh_later(); }
         return;
     }
     if (tag >= PANEL_TAG_CLOSE) return;
