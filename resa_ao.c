@@ -1755,6 +1755,15 @@ static int      g_csig_n = -1;                    /* -1 = nothing looked at yet 
 static char     g_clist[sizeof ((Cfg *)0)->custom_shader_file];
 static uint64_t g_custom_next_us;                 /* hot-reload poll: about once a second, not every frame */
 
+/* Chain cache: every file that is compiled stays compiled.  g_lf = the loaded files (which g_cp slots are theirs); g_ord = the slots that RUN,
+ * in list order.  Switching an effect off/on only changes g_ord (instant); a first-time effect is appended without touching the others.
+ * Only a changed file, a changed depth setting, a size change or a new context rebuilds everything. */
+typedef struct { char name[CUSTOM_NAME_MAX]; time_t mtime; long long size; int first, n; } CLoaded;
+static CLoaded g_lf[CUSTOM_MAX_FILES];
+static int     g_lf_n;
+static int     g_ord[CUSTOM_MAX_PASSES];
+static int     g_ord_n;
+
 /* What the user's files get for free.  GLSL_COMMON ALREADY declares uDepth, uProj, uSize, oColor, linZ(), clampP(), zAt() and posAt():
  * declaring uDepth a second time is a compile error, so only uScene, uInput and uTime are added here.  Each pass then gets its own
  * "#line N" (see custom_make_src) so the compiler's error lines count in lines of the USER'S file, not of this header. */
@@ -1798,6 +1807,8 @@ static void custom_drop(void) {                   /* delete our programs, sample
     }
     memset(g_cp, 0, sizeof g_cp);
     g_cp_n = 0;
+    g_lf_n = 0;
+    g_ord_n = 0;
     fxt_free_all();
     fxu_clear();
 }
@@ -1807,6 +1818,8 @@ static void custom_forget(void) {                 /* the EAGLContext changed: th
     fxu_forget();
     lut_forget();
     g_cp_n = 0;
+    g_lf_n = 0;
+    g_ord_n = 0;
     g_csig_n = -1;
     g_clist[0] = 0;
     g_custom_next_us = 0;
@@ -2602,6 +2615,33 @@ static int load_fx_file(GLuint vs, const CFileSig *sg) {
 
 #include "resa_fx_auto.h"   /* auto-detect of *.fx in Documents */
 
+
+/* the slots of the files in names[] (those that are loaded), in that order, become the passes that run */
+static void custom_rebuild_order(char names[][CUSTOM_NAME_MAX], int nf) {
+    g_ord_n = 0;
+    for (int i = 0; i < nf; i++)
+        for (int k = 0; k < g_lf_n; k++)
+            if (!strcmp(g_lf[k].name, names[i])) {
+                for (int s = 0; s < g_lf[k].n && g_ord_n < CUSTOM_MAX_PASSES; s++) g_ord[g_ord_n++] = g_lf[k].first + s;
+                break;
+            }
+}
+static int custom_is_loaded(const char *name) {
+    for (int k = 0; k < g_lf_n; k++) if (!strcmp(g_lf[k].name, name)) return 1;
+    return 0;
+}
+/* compile one file into the chain (appends to g_cp) and remember which slots are its own */
+static int custom_load_one(GLuint vs, const CFileSig *sg) {
+    const int before = g_cp_n;
+    const int ok = is_fx_name(sg->name) ? load_fx_file(vs, sg) : custom_load_file(vs, sg);
+    if (ok && g_lf_n < CUSTOM_MAX_FILES) {
+        CLoaded *l = &g_lf[g_lf_n++];
+        snprintf(l->name, sizeof l->name, "%s", sg->name);
+        l->mtime = sg->mtime; l->size = sg->size; l->first = before; l->n = g_cp_n - before;
+    }
+    return ok;
+}
+
 /* Returns 1 if a custom chain is active afterwards, 0 if not (the built-in composite is used).  Cheap when nothing changed: one stat() per file. */
 static int load_custom_shader(GLuint vs) {
     if (!vs) return 0;
@@ -2630,7 +2670,35 @@ static int load_custom_shader(GLuint vs) {
     int same = g_csig_n == nf && !strcmp(g_clist, g_cfg.custom_shader_file) && !strcmp(g_fxd_sig_last, g_fxd_sig);   /* a changed depth setting reloads the chain */
     for (int i = 0; same && i < nf; i++)
         same = !strcmp(sig[i].name, g_csig[i].name) && sig[i].present == g_csig[i].present && sig[i].mtime == g_csig[i].mtime && sig[i].size == g_csig[i].size;
-    if (same) return g_cp_n > 0;                      /* same files as last time (a broken one is reported once, not every second) */
+    if (same) return g_ord_n > 0;                     /* same files as last time (a broken one is reported once, not every second) */
+
+    /* Cache path: the list changed (an effect was switched on/off) but nothing that is already compiled did.  Keep it, compile only what is new. */
+    if (g_cp_n > 0 && g_lf_n > 0 && g_csig_n >= 0 && total <= CUSTOM_MAX_FILES && !strcmp(g_clist, g_cfg.custom_shader_file) && !strcmp(g_fxd_sig_last, g_fxd_sig)) {
+        int inc = 1;
+        for (int i = 0; inc && i < nf; i++) if (!sig[i].present) inc = 0;
+        for (int k = 0; inc && k < g_lf_n; k++) {         /* a compiled file that changed on disk (or vanished) needs the full rebuild */
+            char path[CUSTOM_PATH_MAX];
+            struct stat st;
+            snprintf(path, sizeof path, "%s/%s", g_dir, g_lf[k].name);
+            if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_mtime != g_lf[k].mtime || (long long)st.st_size != g_lf[k].size) inc = 0;
+        }
+        if (inc) {
+            int ok = 1, fresh = 0;
+            gl_err_drain("custom shader (before)", 0);
+            for (int i = 0; ok && i < nf; i++)
+                if (!custom_is_loaded(sig[i].name)) { ok = custom_load_one(vs, &sig[i]); fresh++; }
+            if (ok && fresh && gl_err_drain("custom shader load", 1)) ok = 0;
+            if (ok && custom_uses_lut()) { lut_sync(); if (!R.tex_lut) ok = 0; }
+            if (ok) {
+                memcpy(g_csig, sig, sizeof sig);
+                g_csig_n = nf;
+                custom_rebuild_order(names, nf);
+                logf_("custom shader: chain updated without recompiling - %d pass%s run, %d new file%s compiled\n", g_ord_n, g_ord_n == 1 ? "" : "es", fresh, fresh == 1 ? "" : "s");
+                return g_ord_n > 0;
+            }
+            logf_("custom shader: incremental load failed - rebuilding the whole chain\n");   /* e.g. the pass cap: the full path only compiles what is switched on */
+        }
+    }
     memcpy(g_csig, sig, sizeof sig);
     g_csig_n = nf;
     snprintf(g_clist, sizeof g_clist, "%s", g_cfg.custom_shader_file);
@@ -2656,8 +2724,9 @@ static int load_custom_shader(GLuint vs) {
     if (missing) return 0;                            /* it loads the moment the file shows up: its signature changes then */
 
     int ok = 1;
+    custom_drop();                                    /* (also after a failed incremental try) */
     for (int i = 0; ok && i < nf; i++) {
-        ok = is_fx_name(sig[i].name) ? load_fx_file(vs, &sig[i]) : custom_load_file(vs, &sig[i]);     /* both append to g_cp, under the CUSTOM_MAX_PASSES cap */
+        ok = custom_load_one(vs, &sig[i]);            /* appends to g_cp, under the CUSTOM_MAX_PASSES cap */
     }
     if (ok && gl_err_drain("custom shader load", 1)) {
         logf_("custom shader: GL error while setting it up - the built-in look stays\n");
@@ -2672,6 +2741,7 @@ static int load_custom_shader(GLuint vs) {
         logf_("custom shader: '%s' rejected - the built-in look stays until the file(s) are fixed\n", g_cfg.custom_shader_file);
         return 0;
     }
+    custom_rebuild_order(names, nf);
     logf_("custom shader: '%s' OK - %d pass%s\n", g_cfg.custom_shader_file, g_cp_n, g_cp_n == 1 ? "" : "es");
     {
         int rt = 0;
@@ -2942,7 +3012,7 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
     const float invsig = c.blur_radius > 0 ? 2.0f / (float)(c.blur_radius * c.blur_radius) : 1.0f;   /* sigma = radius/2 */
     int err = 0;
     const int use_ssr = R.ssr.prog && c.ssr_intensity > 0.0f && (view == 1 || view == 6);   /* SSR only where it can be seen */
-    int use_custom = c.use_custom_shader && g_cp_n > 0 && view == 1 && (R.tex_lut || !custom_uses_lut());   /* debug views (2..6) are never post-processed */
+    int use_custom = c.use_custom_shader && g_ord_n > 0 && view == 1 && (R.tex_lut || !custom_uses_lut());   /* debug views (2..6) are never post-processed */
     int n_custom = 0;                                                                        /* passes of the chain that run this frame */
 #define STAGE(name) do { if (gl_err_drain(name, 1)) { err = 1; goto out; } } while (0)
 
@@ -2952,12 +3022,12 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
     gl.ColorMask(1, 1, 1, 1);
 
     /* a chain of 2+ passes needs ping-pong targets between its passes; if they cannot be made, only the chain is given up, never AO */
-    if (use_custom && g_cp_n > 1 && !res_ensure_pp(&R, g_cp_n > 2 ? 2 : 1)) {
+    if (use_custom && g_ord_n > 1 && !res_ensure_pp(&R, g_ord_n > 2 ? 2 : 1)) {
         logf_("custom shader: could not make the ping-pong buffers - the chain is switched off until a file changes (AO keeps running)\n");
         custom_drop();
         use_custom = 0;
     }
-    if (use_custom) n_custom = g_cp_n;
+    if (use_custom) n_custom = g_ord_n;
 
     /* 1. copy colour + depth(+stencil) out of the scene FBO (same size, NEAREST: a plain copy) */
     gl.BindFramebuffer(GLC_READ_FRAMEBUFFER, sc->fbo);
@@ -3034,8 +3104,9 @@ static int ao_frame(const Scene *sc, const Proj *pj, int view) {
         int last = -1;                                    /* the last pass that writes the IMAGE (rt0 < 0); only it draws into the engine scene FBO */
         int pp_i = 0;                                     /* ping-pong index, advanced only by passes that write the image */
         int rt_n = 0;                                     /* effect-texture passes drawn so far (fx_max_rt) */
-        for (int i = 0; i < n_custom; i++) if (g_cp[i].rt0 < 0) last = i;
-        for (int i = 0; i < n_custom; i++) {
+        for (int oi = 0; oi < n_custom; oi++) if (g_cp[g_ord[oi]].rt0 < 0) last = g_ord[oi];
+        for (int oi = 0; oi < n_custom; oi++) {
+            const int i = g_ord[oi];                      /* g_cp slot (disabled-but-cached effects are not in g_ord) */
             const CPass *cp = &g_cp[i];
             const int to_tex = cp->rt0 >= 0;
             const FxTex *ft = to_tex ? &g_fxt[cp->rt0] : NULL;
