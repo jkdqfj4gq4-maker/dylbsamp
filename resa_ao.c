@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.5-fxui-hbao"
+#define AO_VERSION "v1.6-hudprobe"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -342,6 +342,7 @@ typedef struct {
     int   fx_depth_log;      /* RESHADE_DEPTH_INPUT_IS_LOGARITHMIC */
     int   fx_depth_upside_down; /* RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN */
     float fx_depth_mult;     /* RESHADE_DEPTH_MULTIPLIER */
+    int   hud_probe;         /* HUD draw probe (resa_hud_probe.h): frames logged per burst, 0 = off */
 } Cfg;
 
 static Cfg g_cfg;
@@ -387,6 +388,7 @@ static void cfg_defaults(Cfg *c) {
     c->fx_depth_mult = 1.0f;
     c->fx_button = 1;
     c->fx_button_reset = 0;
+    c->hud_probe = 2;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -428,6 +430,7 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fx_depth_mult"))        c->fx_depth_mult = clampf_(f, 0.001f, 1000.0f);
     else if (!strcmp(k, "fx_button"))    c->fx_button = i ? 1 : 0;
     else if (!strcmp(k, "fx_button_reset")) c->fx_button_reset = i ? 1 : 0;
+    else if (!strcmp(k, "hud_probe"))    c->hud_probe = clampi_(i, 0, 10);
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -517,6 +520,8 @@ static const char CFG_DEFAULT_TEXT[] =
     "fx_button=1\n"
     "; set to 1 once to put the button back at its default spot and make it visible again, then set it back to 0\n"
     "fx_button_reset=0\n"
+    "; HUD draw probe (log only, changes nothing on screen): frames logged per burst, 0 = off.  Bursts start 12 s after launch, then every 20 s.\n"
+    "hud_probe=2\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
@@ -583,7 +588,8 @@ static void cfg_poll(void) {
 }
 
 /* ------------------------------------------------------------------ hook plumbing (same mechanism as the probe) */
-#define FN_LIST(X) X(glInvalidateFramebuffer) X(glUniformMatrix4fv)
+#define FN_LIST(X) X(glInvalidateFramebuffer) X(glUniformMatrix4fv) \
+    X(glDrawArrays) X(glDrawElements) X(glDrawArraysInstanced) X(glDrawElementsInstanced) X(glDrawRangeElements)
 enum {
 #define X(n) F_##n,
     FN_LIST(X)
@@ -3499,6 +3505,8 @@ static void btn_request(int on, int reset) { (void)on; (void)reset; }
 #endif
 
 /* ------------------------------------------------------------------ the GL hooks */
+#include "resa_hud_probe.h"   /* v1.6 HUD draw probe: hp_on_invalidate(), hp_draw(), hk_glDraw* */
+
 typedef void (*fn_InvalidateFramebuffer)(GLenum, GLsizei, const GLenum *);
 typedef void (*fn_UniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *);
 
@@ -3506,6 +3514,7 @@ static void hk_glInvalidateFramebuffer(GLenum target, GLsizei n, const GLenum *a
     hook_first(F_glInvalidateFramebuffer);
     atomic_fetch_add_explicit(&g_calls_inval, 1, memory_order_relaxed);
     note_context();
+    hp_on_invalidate(target, n, att);                     /* log-only HUD probe, before AO and before the engine */
     ao_on_scene_invalidate(target, n, att);               /* BEFORE the engine's call: the depth is still valid here */
     maybe_summary();
     fn_InvalidateFramebuffer o = (fn_InvalidateFramebuffer)orig_of(F_glInvalidateFramebuffer);
@@ -3527,6 +3536,11 @@ static void *hook_for(int f) {
     switch (f) {
         case F_glInvalidateFramebuffer: return (void *)hk_glInvalidateFramebuffer;
         case F_glUniformMatrix4fv:      return (void *)hk_glUniformMatrix4fv;
+        case F_glDrawArrays:            return (void *)hk_glDrawArrays;
+        case F_glDrawElements:          return (void *)hk_glDrawElements;
+        case F_glDrawArraysInstanced:   return (void *)hk_glDrawArraysInstanced;
+        case F_glDrawElementsInstanced: return (void *)hk_glDrawElementsInstanced;
+        case F_glDrawRangeElements:     return (void *)hk_glDrawRangeElements;
         default:                        return NULL;
     }
 }
@@ -3549,7 +3563,7 @@ static void *hk_dlsym(void *handle, const char *name) {
 
 /* ------------------------------------------------------------------ fishhook + constructor (iOS only) */
 #ifndef RESA_TEST
-static struct rebinding g_rebs[3];
+static struct rebinding g_rebs[8];
 static char g_match[1100];                                /* "/ReSALauncher.app/" (or the exe's folder if there is no .app) */
 static int  g_match_prefix;
 
@@ -3569,6 +3583,14 @@ static void install_fishhook(const char *exe) {
     g_rebs[1].replaced = &fh_orig[F_glInvalidateFramebuffer];
     g_rebs[2].name = "glUniformMatrix4fv";      g_rebs[2].replacement = (void *)hk_glUniformMatrix4fv;
     g_rebs[2].replaced = &fh_orig[F_glUniformMatrix4fv];
+    {                                                     /* v1.6: the draw calls, for the HUD probe */
+        static const int draw_ids[5] = { F_glDrawArrays, F_glDrawElements, F_glDrawArraysInstanced, F_glDrawElementsInstanced, F_glDrawRangeElements };
+        for (int i = 0; i < 5; i++) {
+            g_rebs[3 + i].name = fnames[draw_ids[i]];
+            g_rebs[3 + i].replacement = hook_for(draw_ids[i]);
+            g_rebs[3 + i].replaced = &fh_orig[draw_ids[i]];
+        }
+    }
 
     const char *app = NULL;
     for (const char *p = strstr(exe, ".app/"); p; p = strstr(p + 1, ".app/")) app = p;     /* the last ".app/" */
@@ -3584,7 +3606,7 @@ static void install_fishhook(const char *exe) {
         g_match_prefix = 1;
     }
     _dyld_register_func_for_add_image(on_add_image);      /* runs for every loaded image right now, then for each new one */
-    logf_("hooks: fishhook (dlsym + 2 GL names) on images matching '%s' (%s), %d patched so far\n",
+    logf_("hooks: fishhook (dlsym + 7 GL names) on images matching '%s' (%s), %d patched so far\n",
           g_match, g_match_prefix ? "prefix" : "bundle folder", atomic_load(&g_patched));
 }
 
