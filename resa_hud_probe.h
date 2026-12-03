@@ -1,4 +1,4 @@
-/* resa_hud_probe.h  --  v1.7 HUD draw probe + HUD hider.
+/* resa_hud_probe.h  --  v1.8 HUD draw probe + HUD hider (post-scene AND scene-FBO).
  *
  * Include it in resa_ao.c, PART D, right after maybe_summary() and BEFORE hk_glInvalidateFramebuffer.
  * It needs: gl (GLF), g_gl_ready, gl_load(), g_cfg.hud_probe / hud_hide / hud_hide_tex[] / hud_hide_tex_n, logf_(), since_s(), now_us(), g_t0,
@@ -20,6 +20,12 @@
  *   hud_hide_tex=9, 924    skip only the draws whose texture on unit 0 is one of these ids (up to 8; the ids are in the probe lines)
  *   Draw #0 is never skipped, and nothing is skipped unless the draw FBO is NOT the scene FBO, so a phase that failed to end can never blank the world.
  *
+ * v1.8: THE HUD IS INSIDE THE SCENE.  hud_hide=1 hid all 19 post-scene draws and the HUD stayed, so it is drawn into the scene FBO before the seam.
+ *   SCENE TAIL (part of hud_probe): in every frame after a captured one, the last HP_RING draws into the scene FBO before the seam are logged
+ *     ("hud-probe scene sN ..."), identical neighbours merged.  The HUD is normally the very last thing drawn, so look at the tail.
+ *   SCENE HIDER (ini, live): hud_scene_tex=ids / hud_scene_prog=ids skip draws INTO the scene FBO by unit-0 texture / program;
+ *     hud_scene_nodepth=1 skips every scene draw with the depth test off.  Only draws whose FBO is the scene FBO are ever skipped.
+ *
  * SAFETY: render thread only (the thread of the first scene invalidate), the probe only reads GL state and puts back the active texture unit it moves,
  *         hard line cap, switches itself off if the GL functions cannot be resolved.
  */
@@ -27,7 +33,8 @@
 #define RESA_HUD_PROBE_H
 
 #define HP_MAX_BURSTS 10
-#define HP_LINE_CAP   400
+#define HP_LINE_CAP   1000
+#define HP_RING       40
 
 typedef struct {                       /* only ints: memcmp-able, no padding */
     int      fbo, prog, tex[4], vp[4];
@@ -43,6 +50,9 @@ static struct {
     uint64_t next_burst_us;
     pthread_t th;
     HpSig    last;
+    int      sc_active;                /* the scene phase now running records its tail */
+    struct { HpSig s; unsigned idx; unsigned long long count; } ring[HP_RING];
+    unsigned ring_n, sc_no, scene_hidden_total;
     int      have_last;
     unsigned run, run_first;
     unsigned long long run_verts;
@@ -59,6 +69,25 @@ static void hp_flush_run(void) {
            g_hp.run_verts, s->kind ? "elements" : "arrays", s->mode, s->skipped ? "  [HIDDEN]" : "");
     g_hp.run = 0;
     g_hp.have_last = 0;
+}
+
+static void hp_scene_flush(unsigned scene_total) {
+    const unsigned n = g_hp.ring_n < HP_RING ? g_hp.ring_n : HP_RING;
+    const unsigned start = g_hp.ring_n - n;
+    HP_LOG("hud-probe scene-tail s%u: last %u of %u scene draws before the seam\n", ++g_hp.sc_no, n, scene_total);
+    unsigned i = 0;
+    while (i < n) {
+        const unsigned ei = (start + i) % HP_RING;
+        unsigned j = i + 1;
+        unsigned long long ind = g_hp.ring[ei].count;
+        while (j < n && !memcmp(&g_hp.ring[ei].s, &g_hp.ring[(start + j) % HP_RING].s, sizeof(HpSig))) { ind += g_hp.ring[(start + j) % HP_RING].count; j++; }
+        const HpSig *s = &g_hp.ring[ei].s;
+        HP_LOG("hud-probe scene s%u #%u..%u fbo=%d prog=%d tex=[%d,%d,%d,%d] vp=%dx%d@%d,%d blend=%d(0x%x->0x%x) scissor=%d depth=%d cull=%d draws=%u indices=%llu %s/mode 0x%x%s\n",
+               g_hp.sc_no, g_hp.ring[ei].idx, g_hp.ring[ei].idx + (j - i) - 1, s->fbo, s->prog, s->tex[0], s->tex[1], s->tex[2], s->tex[3], s->vp[2], s->vp[3], s->vp[0], s->vp[1],
+               s->blend, (unsigned)s->bsrc, (unsigned)s->bdst, s->scissor, s->depth, s->cull, j - i, ind, s->kind ? "elements" : "arrays", s->mode, s->skipped ? "  [HIDDEN]" : "");
+        i = j;
+    }
+    g_hp.ring_n = 0;
 }
 
 static void hp_frame_end(const char *why) {
@@ -94,10 +123,48 @@ static void hp_sig(HpSig *s, GLenum mode, unsigned kind) {
     s->kind = kind;
 }
 
+/* cheap version for the scene hider: only what the skip rules look at (fbo, program, unit-0 texture, depth test) */
+static void hp_sig_lite(HpSig *s) {
+    GLint act = 0;
+    memset(s, 0, sizeof *s);
+    gl.GetIntegerv(GLC_DRAW_FRAMEBUFFER_BINDING, &s->fbo);
+    gl.GetIntegerv(GLC_CURRENT_PROGRAM, &s->prog);
+    gl.GetIntegerv(GLC_ACTIVE_TEXTURE, &act);
+    if (act != (GLint)GLC_TEXTURE0) gl.ActiveTexture(GLC_TEXTURE0);
+    gl.GetIntegerv(GLC_TEXTURE_BINDING_2D, &s->tex[0]);
+    if (act != (GLint)GLC_TEXTURE0) gl.ActiveTexture((GLenum)act);
+    s->depth = gl.IsEnabled(GLC_DEPTH_TEST) ? 1 : 0;
+}
+
+/* scene phase (phase 0): count, record the tail when armed, skip by the scene rules.  Returns 1 = drop this draw. */
+static int hp_scene_draw(unsigned kind, GLenum mode, GLsizei count, GLsizei inst) {
+    const unsigned di = g_hp.n[0]++;
+    const int hide_on = g_cfg.hud_scene_tex_n > 0 || g_cfg.hud_scene_prog_n > 0 || g_cfg.hud_scene_nodepth;
+    if (!g_hp.sc_active && !(hide_on && g_hp.scene_fbo)) return 0;
+    HpSig s;
+    if (g_hp.sc_active) hp_sig(&s, mode, kind); else hp_sig_lite(&s);
+    int skip = 0;
+    if (hide_on && g_hp.scene_fbo && s.fbo == g_hp.scene_fbo) {
+        if (g_cfg.hud_scene_nodepth && !s.depth) skip = 1;
+        for (int i = 0; !skip && i < g_cfg.hud_scene_tex_n; i++)  if (s.tex[0] == g_cfg.hud_scene_tex[i])  skip = 1;
+        for (int i = 0; !skip && i < g_cfg.hud_scene_prog_n; i++) if (s.prog == g_cfg.hud_scene_prog[i]) skip = 1;
+    }
+    s.skipped = skip;
+    if (skip && ++g_hp.scene_hidden_total <= 3) HP_LOG("hud-hide: hiding SCENE draw #%u prog=%d tex=%d depth=%d indices=%d\n", di, s.prog, s.tex[0], s.depth, (int)count);
+    if (g_hp.sc_active) {
+        const unsigned e = g_hp.ring_n % HP_RING;
+        g_hp.ring[e].s = s;
+        g_hp.ring[e].idx = di;
+        g_hp.ring[e].count = (unsigned long long)(count > 0 ? count : 0) * (unsigned long long)(inst > 0 ? inst : 1);
+        g_hp.ring_n++;
+    }
+    return skip;
+}
+
 /* Called by every draw hook BEFORE the engine's call.  Returns 1 = the hider wants this draw dropped (the hook then does not call the engine). */
 static int hp_draw(unsigned kind, GLenum mode, GLsizei count, GLsizei inst) {
     if (!g_hp.th_set || !g_gl_ready || !pthread_equal(pthread_self(), g_hp.th)) return 0;
-    if (g_hp.phase == 0) { g_hp.n[0]++; return 0; }                    /* scene draws: only counted */
+    if (g_hp.phase == 0) return hp_scene_draw(kind, mode, count, inst);   /* scene draws: counted, tail recorded, scene hider */
     const unsigned di = g_hp.n[1]++;                                    /* 0 = the up-scale */
     const int hide_on = g_cfg.hud_hide || g_cfg.hud_hide_tex_n > 0;
     if (!g_hp.capturing && !hide_on) return 0;
@@ -140,7 +207,8 @@ static int hp_draw(unsigned kind, GLenum mode, GLsizei count, GLsizei inst) {
 /* called at the top of hk_glInvalidateFramebuffer with the hook's own arguments, before AO and before the engine's call */
 static void hp_on_invalidate(GLenum target, GLsizei n, const GLenum *att) {
     if (g_hp.dead || !att) return;
-    if (g_cfg.hud_probe <= 0 && !g_cfg.hud_hide && g_cfg.hud_hide_tex_n <= 0 && !g_hp.capturing) return;
+    if (g_cfg.hud_probe <= 0 && !g_cfg.hud_hide && g_cfg.hud_hide_tex_n <= 0 && !g_hp.capturing && !g_hp.sc_active
+        && g_cfg.hud_scene_tex_n <= 0 && g_cfg.hud_scene_prog_n <= 0 && !g_cfg.hud_scene_nodepth) return;
     int hasD = 0, hasS = 0, hasC = 0;
     for (int i = 0; i < n && i < 8; i++) { hasD |= att[i] == GLC_DEPTH_ATTACHMENT; hasS |= att[i] == GLC_STENCIL_ATTACHMENT; hasC |= att[i] == GLC_COLOR_ATTACHMENT0; }
     const int scene = n == 2 && hasD && hasS && (target == GLC_FRAMEBUFFER || target == GLC_DRAW_FRAMEBUFFER);
@@ -154,6 +222,7 @@ static void hp_on_invalidate(GLenum target, GLsizei n, const GLenum *att) {
         }
         if (g_hp.capturing) hp_frame_end("next scene invalidate");
         const unsigned scene_draws = g_hp.n[0];
+        if (g_hp.sc_active) { hp_scene_flush(scene_draws); g_hp.sc_active = 0; }
         const uint64_t t = now_us();
         if (!g_hp.next_burst_us) g_hp.next_burst_us = g_t0 + 12000000ull;                   /* first burst 12 s after start */
         if (g_cfg.hud_probe > 0 && g_hp.frames_left <= 0 && g_hp.bursts < HP_MAX_BURSTS && t >= g_hp.next_burst_us) {
@@ -176,6 +245,7 @@ static void hp_on_invalidate(GLenum target, GLsizei n, const GLenum *att) {
                 g_hp.frame_no++;
                 g_hp.have_last = 0;
                 g_hp.run = 0;
+                g_hp.sc_active = 1;                                                         /* the NEXT scene phase records its tail */
                 HP_LOG("hud-probe f%u: scene invalidate on fbo %d (scene draws of this frame: %u)\n", g_hp.frame_no, f, scene_draws);
             }
         }
