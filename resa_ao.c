@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.7-hudhide"
+#define AO_VERSION "v1.8-scenehide"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -346,6 +346,11 @@ typedef struct {
     int   hud_hide;          /* 1 = skip every post-scene draw except the up-scale (hides the whole engine UI) */
     int   hud_hide_tex[8];   /* skip post-scene draws whose unit-0 texture id is listed */
     int   hud_hide_tex_n;
+    int   hud_scene_tex[8];  /* skip draws INTO the scene FBO whose unit-0 texture id is listed (the HUD seems to be drawn there) */
+    int   hud_scene_tex_n;
+    int   hud_scene_prog[8]; /* ... or whose GL program id is listed */
+    int   hud_scene_prog_n;
+    int   hud_scene_nodepth; /* experimental: skip scene-FBO draws that have the depth test off (2D layers) */
 } Cfg;
 
 static Cfg g_cfg;
@@ -394,9 +399,25 @@ static void cfg_defaults(Cfg *c) {
     c->hud_probe = 2;
     c->hud_hide = 0;
     c->hud_hide_tex_n = 0;
+    c->hud_scene_tex_n = 0;
+    c->hud_scene_prog_n = 0;
+    c->hud_scene_nodepth = 0;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* "9, 924": up to 8 GL ids from the probe lines; empty = none.  Returns how many were read. */
+static int parse_ids_(const char *p, int *out) {
+    int n = 0;
+    while (*p && n < 8) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') break;
+        int id = 0;
+        while (*p >= '0' && *p <= '9') { id = id * 10 + (*p - '0'); p++; }
+        out[n++] = id;
+    }
+    return n;
+}
 
 static void cfg_set(Cfg *c, const char *k, const char *v) {
     float f = (float)atof(v);
@@ -437,18 +458,10 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fx_button_reset")) c->fx_button_reset = i ? 1 : 0;
     else if (!strcmp(k, "hud_probe"))    c->hud_probe = clampi_(i, 0, 10);
     else if (!strcmp(k, "hud_hide"))     c->hud_hide = i ? 1 : 0;
-    else if (!strcmp(k, "hud_hide_tex")) {                 /* "9, 924": up to 8 GL texture ids from the probe lines; empty = none */
-        int n = 0;
-        const char *p = v;
-        while (*p && n < 8) {
-            while (*p == ' ' || *p == ',' || *p == '\t') p++;
-            if (*p < '0' || *p > '9') break;
-            int id = 0;
-            while (*p >= '0' && *p <= '9') { id = id * 10 + (*p - '0'); p++; }
-            c->hud_hide_tex[n++] = id;
-        }
-        c->hud_hide_tex_n = n;
-    }
+    else if (!strcmp(k, "hud_hide_tex"))        c->hud_hide_tex_n = parse_ids_(v, c->hud_hide_tex);
+    else if (!strcmp(k, "hud_scene_tex"))       c->hud_scene_tex_n = parse_ids_(v, c->hud_scene_tex);
+    else if (!strcmp(k, "hud_scene_prog"))      c->hud_scene_prog_n = parse_ids_(v, c->hud_scene_prog);
+    else if (!strcmp(k, "hud_scene_nodepth"))   c->hud_scene_nodepth = i ? 1 : 0;
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -543,6 +556,11 @@ static const char CFG_DEFAULT_TEXT[] =
     "; HUD hider (live): 1 = skip every UI draw after the up-scale.  hud_hide_tex = skip only draws using these GL texture ids (see the hud-probe lines), e.g. 9, 924\n"
     "hud_hide=0\n"
     "hud_hide_tex=\n"
+    "; Scene-FBO hider (live): the engine HUD is drawn INSIDE the scene before the AO seam.  Skip scene draws by unit-0 texture id / GL program id (see the 'hud-probe scene' lines), e.g. hud_scene_tex=9, 924\n"
+    "hud_scene_tex=\n"
+    "hud_scene_prog=\n"
+    "; experimental: 1 = skip every scene draw with the depth test OFF (all 2D layers; may also hide sky / fullscreen effects)\n"
+    "hud_scene_nodepth=0\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
