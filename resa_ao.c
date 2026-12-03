@@ -82,7 +82,7 @@
 #  include "fishhook.h"
 #endif
 
-#define AO_VERSION "v1.6-hudprobe"
+#define AO_VERSION "v1.7-hudhide"
 
 /* ------------------------------------------------------------------ GL types + constants (checked against the Khronos headers by tests/check_consts.py) */
 typedef unsigned int  GLenum;
@@ -343,6 +343,9 @@ typedef struct {
     int   fx_depth_upside_down; /* RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN */
     float fx_depth_mult;     /* RESHADE_DEPTH_MULTIPLIER */
     int   hud_probe;         /* HUD draw probe (resa_hud_probe.h): frames logged per burst, 0 = off */
+    int   hud_hide;          /* 1 = skip every post-scene draw except the up-scale (hides the whole engine UI) */
+    int   hud_hide_tex[8];   /* skip post-scene draws whose unit-0 texture id is listed */
+    int   hud_hide_tex_n;
 } Cfg;
 
 static Cfg g_cfg;
@@ -389,6 +392,8 @@ static void cfg_defaults(Cfg *c) {
     c->fx_button = 1;
     c->fx_button_reset = 0;
     c->hud_probe = 2;
+    c->hud_hide = 0;
+    c->hud_hide_tex_n = 0;
 }
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int   clampi_(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -431,6 +436,19 @@ static void cfg_set(Cfg *c, const char *k, const char *v) {
     else if (!strcmp(k, "fx_button"))    c->fx_button = i ? 1 : 0;
     else if (!strcmp(k, "fx_button_reset")) c->fx_button_reset = i ? 1 : 0;
     else if (!strcmp(k, "hud_probe"))    c->hud_probe = clampi_(i, 0, 10);
+    else if (!strcmp(k, "hud_hide"))     c->hud_hide = i ? 1 : 0;
+    else if (!strcmp(k, "hud_hide_tex")) {                 /* "9, 924": up to 8 GL texture ids from the probe lines; empty = none */
+        int n = 0;
+        const char *p = v;
+        while (*p && n < 8) {
+            while (*p == ' ' || *p == ',' || *p == '\t') p++;
+            if (*p < '0' || *p > '9') break;
+            int id = 0;
+            while (*p >= '0' && *p <= '9') { id = id * 10 + (*p - '0'); p++; }
+            c->hud_hide_tex[n++] = id;
+        }
+        c->hud_hide_tex_n = n;
+    }
     else if (!strcmp(k, "use_custom_shader")) c->use_custom_shader = i ? 1 : 0;
     else if (!strcmp(k, "custom_lut")) {                   /* one PNG inside Documents (uLut / iChannel3 in the custom shaders) */
         size_t n = strlen(v);
@@ -522,6 +540,9 @@ static const char CFG_DEFAULT_TEXT[] =
     "fx_button_reset=0\n"
     "; HUD draw probe (log only, changes nothing on screen): frames logged per burst, 0 = off.  Bursts start 12 s after launch, then every 20 s.\n"
     "hud_probe=2\n"
+    "; HUD hider (live): 1 = skip every UI draw after the up-scale.  hud_hide_tex = skip only draws using these GL texture ids (see the hud-probe lines), e.g. 9, 924\n"
+    "hud_hide=0\n"
+    "hud_hide_tex=\n"
     "; 1 = write a short status line to resa_ao_log.txt every ~10 s\n"
     "verbose=0\n";
 
@@ -3505,7 +3526,7 @@ static void btn_request(int on, int reset) { (void)on; (void)reset; }
 #endif
 
 /* ------------------------------------------------------------------ the GL hooks */
-#include "resa_hud_probe.h"   /* v1.6 HUD draw probe: hp_on_invalidate(), hp_draw(), hk_glDraw* */
+#include "resa_hud_probe.h"   /* v1.7 HUD probe + hider: hp_on_invalidate(), hp_draw(), hk_glDraw* */
 
 typedef void (*fn_InvalidateFramebuffer)(GLenum, GLsizei, const GLenum *);
 typedef void (*fn_UniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *);
